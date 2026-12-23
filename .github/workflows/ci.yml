@@ -1,0 +1,79 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# One in-progress run per ref — a newer push supersedes the older run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Least privilege by default. Jobs elevate only if strictly required
+# (none currently do beyond read access to the repo).
+permissions:
+  contents: read
+
+jobs:
+  secret-scan:
+    name: Secret scan (gitleaks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # Full history so gitleaks can scan commits, not just the tip.
+      - name: Checkout full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Run gitleaks
+        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  repo-hygiene:
+    name: Repo hygiene
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: No tracked dotenv or key files
+        run: |
+          set -euo pipefail
+          tracked_env=$(git ls-files | grep -E '(^|/)\.env(\.|$)' | grep -v '^\.env\.example$' || true)
+          if [ -n "$tracked_env" ]; then
+            echo "::error::Tracked dotenv file(s) found — only .env.example may be committed:"
+            echo "$tracked_env"
+            exit 1
+          fi
+          tracked_keys=$(git ls-files | grep -E '\.(pem|key|p12|pfx|keystore)$' || true)
+          if [ -n "$tracked_keys" ]; then
+            echo "::error::Tracked key/certificate file(s) found:"
+            echo "$tracked_keys"
+            exit 1
+          fi
+          echo "OK: no tracked dotenv/key files"
+
+      - name: Governance files present
+        run: |
+          set -euo pipefail
+          for f in LICENSE SECURITY.md AGENTS.md CODEOWNERS .github/PULL_REQUEST_TEMPLATE.md .gitleaks.toml; do
+            if [ ! -f "$f" ]; then
+              echo "::error::Missing required governance file: $f"
+              exit 1
+            fi
+          done
+          echo "OK: governance files present"
+
+      - name: AGENTS.md line budget (< 150)
+        run: |
+          set -euo pipefail
+          lines=$(wc -l < AGENTS.md | tr -d '[:space:]')
+          if [ "$lines" -ge 150 ]; then
+            echo "::error::AGENTS.md is $lines lines; budget is < 150"
+            exit 1
+          fi
+          echo "OK: AGENTS.md is $lines lines"

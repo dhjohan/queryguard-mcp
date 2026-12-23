@@ -1,0 +1,13 @@
+# Extend gitleaks' built-in rule set. Keep this file minimal: allowlist
+# entries are review-worthy exceptions, never a dumping ground. Every entry
+# added here must be justified in the PR that adds it.
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Project-specific allowances (add only with a review-worthy reason)"
+paths = [
+  # MIT license text; not a secret and not expected to change.
+  '''^LICENSE$''',
+]
