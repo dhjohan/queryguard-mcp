@@ -1,0 +1,16 @@
+# Normalize line endings to LF inside the repository, so diffs stay clean
+# across platforms (Windows, macOS, Linux) and CI.
+* text=auto eol=lf
+
+# Binary files — never apply line-ending normalization
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.webp binary
+*.woff binary
+*.woff2 binary
+*.pdf binary
+*.zip binary
+*.gz binary
