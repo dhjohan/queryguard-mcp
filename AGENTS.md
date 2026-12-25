@@ -8,30 +8,22 @@ Single source of truth for AI coding agents and human contributors in this repos
 
 ## Build state
 
-The repo is mid-bootstrap. Implementation plan: Phase 0 (bootstrap: toolchain + CI + first passing test) → Phase 1 (sandboxed DB + catalog) → Phase 2 (AST firewall) → Phase 3 (cost budgets + redactor) → Phase 4 (stateless MCP server) → Phase 5 (MRTR `input_required` flow) → Phase 6 (auth, rate limiting, audit, metrics) → Phase 7 (adversarial suite + demo). Do not skip ahead. One step = one branch = one PR.
+Step 1 (bootstrap) landed: toolchain, lockfile, CI build/audit jobs, first passing smoke test. Next: Phase 1. Implementation plan: Phase 0 (bootstrap) → Phase 1 (sandboxed DB + catalog) → Phase 2 (AST firewall) → Phase 3 (cost budgets + redactor) → Phase 4 (stateless MCP server) → Phase 5 (MRTR `input_required` flow) → Phase 6 (auth, rate limiting, audit, metrics) → Phase 7 (adversarial suite + demo). Do not skip ahead. One step = one branch = one PR.
 
 ## Commands
 
-### Available now (Phase 0)
-
-| Task | Command |
-| :--- | :--- |
+| Task                   | Command                                                                        |
+| :--------------------- | :----------------------------------------------------------------------------- |
 | Inspect before staging | `git status --short`, then `git diff --cached` — mandatory before every commit |
-| Secret scan | `gitleaks detect --source . --redact` (CI runs this on every push/PR) |
-| Agent-file budget | `AGENTS.md` stays under 150 lines |
-
-### Available from Step 1 (bootstrap lands `package.json` + lockfile)
-
-Until then these are **inoperative** — report that, never invent alternatives or fake their output.
-
-| Task | Command |
-| :--- | :--- |
-| Install (clean) | `npm ci` (never `npm install` in CI; the lockfile is the source of truth) |
-| Lint | `npm run lint` |
-| Typecheck | `npm run typecheck` (strict TS, `noUncheckedIndexedAccess`) |
-| Unit tests | `npm test` |
-| Integration tests | `npm run test:integration` (needs the docker-compose Postgres) |
-| Build | `npm run build` |
+| Secret scan            | `gitleaks detect --source . --redact` (CI runs this on every push/PR)          |
+| Install (clean)        | `npm ci` (never `npm install` in CI; the lockfile is the source of truth)      |
+| Lint / format check    | `npm run lint` (fix: `npm run format`)                                         |
+| Typecheck              | `npm run typecheck` (strict TS, `noUncheckedIndexedAccess`)                    |
+| Unit tests             | `npm test`                                                                     |
+| Integration tests      | `npm run test:integration` (needs the docker-compose Postgres — Phase 1)       |
+| Build                  | `npm run build`                                                                |
+| Dependency audit       | `npm audit --audit-level=high` (CI blocks high+)                               |
+| Agent-file budget      | `AGENTS.md` stays under 150 lines                                              |
 
 ## Architecture & boundaries
 
