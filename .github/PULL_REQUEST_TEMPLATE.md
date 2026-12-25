@@ -11,11 +11,11 @@ What this PR does and why. Reference the relevant plan phase/step.
 <!-- Run the commands from AGENTS.md and paste the raw output below.
      Never fabricate or edit output. -->
 
-````
+```
 $ <command>
 
 <paste output>
-````
+```
 
 ## Checklist
 
