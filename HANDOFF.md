@@ -5,7 +5,7 @@ Rules live in [`AGENTS.md`](AGENTS.md) · design in [`ARCHITECTURE.md`](ARCHITEC
 roadmap in [`PLAN.md`](PLAN.md) · vulnerability reporting in [`SECURITY.md`](SECURITY.md).
 Update this file whenever project state changes materially; it is a log, not a rulebook.
 
-_Last updated: 2026-12-25, after PR #2 (Step 1 bootstrap) merged._
+_Last updated: 2026-12-26; docs PR #4 open, replaces closed #3._
 
 ## 1. Current state
 
@@ -14,9 +14,10 @@ _Last updated: 2026-12-25, after PR #2 (Step 1 bootstrap) merged._
 | Repo                             | public, MIT, `main` protected by ruleset `default` (PRs required, linear history, no force-push, required checks)                                                                          |
 | Phase −1 (repo hardening)        | merged — PR #1: gitleaks CI, hygiene job, governance files, `AGENTS.md`                                                                                                                    |
 | Step 1 (bootstrap)               | merged — PR #2: toolchain + lockfile, CI build/audit gates, smoke test                                                                                                                     |
+| Docs (HANDOFF/ARCHITECTURE/PLAN) | PR #4 open — replaces closed #3 (stacked-base fix)                                                                                                                                         |
 | Phase 1 (sandboxed DB + catalog) | not started — next per `PLAN.md`                                                                                                                                                           |
 | Required CI contexts on `main`   | `Secret scan (gitleaks)`, `Repo hygiene`, `Build verify`, `Dependency audit`                                                                                                               |
-| Local env                        | Windows + PowerShell, Node 22.17; `gitleaks` is NOT installed locally (download from GitHub releases into the approved temp dir; CI is the authoritative gate)                             |
+| Local env                        | Windows + PowerShell, Node 22.17; `gitleaks` is not on PATH; a release binary is downloaded into the approved temp dir when needed (CI is the authoritative gate)                          |
 | GitHub admin settings            | private vuln reporting ON; Dependabot alerts + security updates ON; secret scanning + push protection ON; wiki OFF; non-provider patterns + validity checks still OFF (optional hardening) |
 
 ## 2. Decision log
@@ -28,6 +29,8 @@ _Last updated: 2026-12-25, after PR #2 (Step 1 bootstrap) merged._
 - **2026-12-25** — `LIMIT` enforcement: `pg` cursor row cap (fetch `max_row_limit + 1`, truncate, kill cursor). NOT SQL wrapping or deparser rewriting (duplicate-column and ORDER-BY hazards).
 - **2026-12-25** — MRTR `requestState`: SDK `createRequestStateCodec` (HMAC-SHA256, TTL, `bind`), not hand-rolled HMAC. Codec is signed, NOT encrypted — payload must never contain secrets or PII.
 - **2026-12-25** — GitHub rulesets API in this environment: `PATCH /rulesets/{id}` returns 404; use `PUT` with the full ruleset body.
+- **2026-12-26** — Docs PR #3 superseded by #4: squash-merging #2 invalidated the stacked branch's merge-base (18-file diff surface). Fix = fresh branch off main + cherry-picks; no rebasing of pushed commits (AGENTS.md rule).
+- **2026-12-26** — `/readyz` (Postgres ping) owned by Phase 1 (where the pg pool first exists); PLAN Phase 6 and ARCHITECTURE §9 aligned.
 
 ## 3. Gotchas learned the hard way
 
@@ -37,6 +40,7 @@ _Last updated: 2026-12-25, after PR #2 (Step 1 bootstrap) merged._
 - **Vitest 5:** project split via `test.projects` (inline configs), not the old `workspaces` field.
 - **PowerShell:** no `||` / `&&` chaining; native commands writing to stderr surface as errors even on success — trust `$LASTEXITCODE`. `gh pr checks <n> --watch --interval 15` is the reliable CI wait.
 - **Smoke test posture:** it asserts behavior (healthz 200; claim-less 2025-era `initialize` rejected with 400 + JSON-RPC error), not protocol-version string equality — see decision log above.
+- **Squash-merge breaks stacked PRs:** merging a PR with squash leaves descendant branches' merge-base stale; their diff surfaces re-include the merged content. Replace such branches from a fresh off-main branch instead of rebasing pushed commits.
 
 ## 4. Verification gate (run before every PR)
 
