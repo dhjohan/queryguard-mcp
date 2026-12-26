@@ -5,7 +5,7 @@ Rules live in [`AGENTS.md`](AGENTS.md) · design in [`ARCHITECTURE.md`](ARCHITEC
 roadmap in [`PLAN.md`](PLAN.md) · vulnerability reporting in [`SECURITY.md`](SECURITY.md).
 Update this file whenever project state changes materially; it is a log, not a rulebook.
 
-_Last updated: 2026-12-25, after Step 1 (bootstrap) and while PR #2 was in review._
+_Last updated: 2026-12-25, after PR #2 (Step 1 bootstrap) merged._
 
 ## 1. Current state
 
@@ -13,7 +13,7 @@ _Last updated: 2026-12-25, after Step 1 (bootstrap) and while PR #2 was in revie
 | :------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Repo                             | public, MIT, `main` protected by ruleset `default` (PRs required, linear history, no force-push, required checks)                                                                          |
 | Phase −1 (repo hardening)        | merged — PR #1: gitleaks CI, hygiene job, governance files, `AGENTS.md`                                                                                                                    |
-| Step 1 (bootstrap)               | PR #2: toolchain + lockfile, CI build/audit gates, smoke test                                                                                                                              |
+| Step 1 (bootstrap)               | merged — PR #2: toolchain + lockfile, CI build/audit gates, smoke test                                                                                                                     |
 | Phase 1 (sandboxed DB + catalog) | not started — next per `PLAN.md`                                                                                                                                                           |
 | Required CI contexts on `main`   | `Secret scan (gitleaks)`, `Repo hygiene`, `Build verify`, `Dependency audit`                                                                                                               |
 | Local env                        | Windows + PowerShell, Node 22.17; `gitleaks` is NOT installed locally (download from GitHub releases into the approved temp dir; CI is the authoritative gate)                             |
@@ -45,7 +45,7 @@ Per `AGENTS.md` → Commands. Minimum: `npm run lint`, `npm run typecheck`, `npm
 
 ## 5. Next steps, in order
 
-1. Land PR #2, then start **Phase 1** (`PLAN.md` splits it into three PRs):
+1. Start **Phase 1** (PR #2 landed; `PLAN.md` splits it into three PRs):
    a. DB sandbox — `db/init/01_roles.sql`, `02_schema.sql`, `03_seed.sql` + integration test proving `queryguard_ro` cannot write or read revoked columns.
    b. Catalog introspection — `src/db/catalog.ts` (oid/attnum → column map, reltuples, indexes, TTL refresh).
    c. Policy schema + loader — `src/policy/schema.ts` + `db/policy.yaml`.

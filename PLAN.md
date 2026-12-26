@@ -7,17 +7,17 @@ design: `ARCHITECTURE.md` · state: `HANDOFF.md`.
 
 ## Status board
 
-| Step     | Scope                                                            | State              |
-| :------- | :--------------------------------------------------------------- | :----------------- |
-| Phase −1 | Repo hardening: secret scanning, CI gates, governance, ruleset   | ✅ merged (PR #1)  |
-| Step 1   | Bootstrap: toolchain, lockfile, CI build/audit gates, smoke test | 🚧 PR #2 in review |
-| Phase 1  | Sandboxed DB + catalog introspection                             | ⏳ next            |
-| Phase 2  | SQL AST firewall                                                 | ⏳                 |
-| Phase 3  | Cost budgets + PII redactor                                      | ⏳                 |
-| Phase 4  | Stateless MCP server (tools/resources)                           | ⏳                 |
-| Phase 5  | Human-in-the-loop `input_required` (MRTR)                        | ⏳                 |
-| Phase 6  | Auth, rate limiting, audit, metrics                              | ⏳                 |
-| Phase 7  | Adversarial suite + multi-replica demo + README polish           | ⏳                 |
+| Step     | Scope                                                            | State             |
+| :------- | :--------------------------------------------------------------- | :---------------- |
+| Phase −1 | Repo hardening: secret scanning, CI gates, governance, ruleset   | ✅ merged (PR #1) |
+| Step 1   | Bootstrap: toolchain, lockfile, CI build/audit gates, smoke test | ✅ merged (PR #2) |
+| Phase 1  | Sandboxed DB + catalog introspection                             | ⏳ next           |
+| Phase 2  | SQL AST firewall                                                 | ⏳                |
+| Phase 3  | Cost budgets + PII redactor                                      | ⏳                |
+| Phase 4  | Stateless MCP server (tools/resources)                           | ⏳                |
+| Phase 5  | Human-in-the-loop `input_required` (MRTR)                        | ⏳                |
+| Phase 6  | Auth, rate limiting, audit, metrics                              | ⏳                |
+| Phase 7  | Adversarial suite + multi-replica demo + README polish           | ⏳                |
 
 ## Phase 1 — Sandboxed DB + catalog (three PRs)
 
@@ -29,7 +29,8 @@ design: `ARCHITECTURE.md` · state: `HANDOFF.md`.
    ~250k orders, ~50k audit_events, ~10k users via `generate_series`, one deliberately missing
    index (e.g. `audit_events(event_type)`) so EXPLAIN produces real Seq Scans.
    **Exit:** integration test as `queryguard_ro` proves `INSERT/UPDATE/DROP/pg_sleep` and
-   `SELECT password_hash` all fail natively at Postgres.
+   `SELECT password_hash` all fail natively at Postgres; `/readyz` returns 200 once the
+   pool pings.
 2. **Catalog introspection.** `src/db/catalog.ts`: startup + TTL-refreshed map of
    `(oid, attnum) → {schema, table, column, dataType, piiRule}` and
    `table → {reltuples, sizeBytes, indexes, columns}` from `information_schema` + `pg_catalog`.
@@ -100,7 +101,7 @@ design: `ARCHITECTURE.md` · state: `HANDOFF.md`.
 2. `src/auth/rateLimit.ts`: token bucket per `(sub, Mcp-Name)`; `429` + `Retry-After`;
    document Redis-for-fleet caveat.
 3. `src/observability/`: pino audit record (see ARCHITECTURE §9) + Prometheus/OTel counters;
-   `/healthz` + `/readyz`.
+   `/healthz` stays live; `/readyz` landed in Phase 1 with the db pool.
 
 ## Phase 7 — Adversarial matrix, demo, polish
 

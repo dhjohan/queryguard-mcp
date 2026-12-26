@@ -50,6 +50,9 @@ src/
 └── observability/    logger.ts (pino), metrics.ts
 ```
 
+Exists today: `index.ts`, `http.ts`, `mcp/`. Planned (see `PLAN.md`): `guard/`, `policy/`,
+`db/`, `auth/`, `observability/`.
+
 Dependency direction is one-way: `mcp → guard → policy → db`. `auth` and `observability`
 are cross-cutting and hold no business logic. Violating the direction (e.g. `policy` importing
 `pg`, or `mcp` importing the parser) is a review-blocker.
@@ -131,7 +134,7 @@ One pino JSON audit record per tool call: `ts, trace_id, sub, method, tool, sql_
 tables, ast_verdict, explain_cost, budget_verdict, mrtr_used, masked_columns, row_count,
 duration_ms, outcome`. Metrics: `queryguard_requests_total{tool,verdict}`,
 `queryguard_explain_cost`, `queryguard_ast_blocks_total{rule}`, `queryguard_mrtr_total{outcome}`.
-`/healthz` liveness; `/readyz` Postgres ping (Phase 1+).
+`/healthz` liveness; `/readyz` Postgres ping (Phase 1).
 
 ## 10. Out of scope for v1
 

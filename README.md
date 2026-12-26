@@ -21,7 +21,7 @@ column-level revokes) as the final backstop.
 | Phase | Scope                                                           | State             |
 | :---- | :-------------------------------------------------------------- | :---------------- |
 | 0     | Repo hardening: secret scanning, CI gates, governance           | ✅ merged (PR #1) |
-| 0.5   | Bootstrap: toolchain, lockfile, CI build/audit jobs, smoke test | 🚧 in review      |
+| 0.5   | Bootstrap: toolchain, lockfile, CI build/audit jobs, smoke test | ✅ merged (PR #2) |
 | 1     | Sandboxed DB + catalog introspection                            | ⏳                |
 | 2     | SQL AST firewall                                                | ⏳                |
 | 3     | Cost budgets + PII redactor                                     | ⏳                |
