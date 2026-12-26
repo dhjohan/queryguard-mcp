@@ -34,6 +34,7 @@ _Last updated: 2026-12-26; Phase 1a merged (PR #6); Phase 1b catalog PR open._
 - **2026-12-26** — Phase 1a merged (PR #6). Hard-secret columns use column-scoped grants; a table-level `SELECT` plus `REVOKE (column)` does not revoke anything.
 - **2026-12-26** — Catalog PII classification is injected as `resolvePiiRule`; `src/db` must not import `src/policy`, so Phase 1c supplies the resolver from `db/policy.yaml`.
 - **2026-12-26** — PR #5 superseded by #6 after `main` advanced (docs #4 merged); fresh branch + cherry-picks, same rule as #3→#4.
+- **2026-12-26** — PR #7 verified against current main `c5f07e5` (Phase 1a merge); its merge base is already current, so no rebase was needed. Refresh from a fresh off-main branch + cherry-picks only if `main` advances.
 
 ## 3. Gotchas learned the hard way
 
@@ -56,7 +57,7 @@ Per `AGENTS.md` → Commands. Minimum: `npm run lint`, `npm run typecheck`, `npm
 
 1. **Phase 1** (three PRs; `PLAN.md`):
    a. ✅ DB sandbox — merged (PR #6): role, schema, seed, integration proof, `/readyz`.
-   b. 🚧 Catalog introspection — current PR: `(oid, attnum)` column map + table metadata, TTL refresh.
+   b. 🚧 Catalog introspection — current PR, based on current main `c5f07e5` (Phase 1a merge): `(oid, attnum)` column map + table metadata, TTL refresh. No rebase needed; refresh only if `main` advances.
    c. ⏳ Policy schema + loader — `src/policy/schema.ts` + `db/policy.yaml` (next after 1b review).
 2. **Phase 2** AST firewall (three PRs) on `@libpg-query/parser` 18.x WASM, including the 40+ case adversarial suite.
 3. Open follow-ups: enable secret-scanning non-provider patterns + validity checks (admin UI);
