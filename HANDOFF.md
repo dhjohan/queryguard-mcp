@@ -1,0 +1,61 @@
+# HANDOFF.md
+
+Point-in-time context for humans and agents picking up this repository.
+Rules live in [`AGENTS.md`](AGENTS.md) · design in [`ARCHITECTURE.md`](ARCHITECTURE.md) ·
+roadmap in [`PLAN.md`](PLAN.md) · vulnerability reporting in [`SECURITY.md`](SECURITY.md).
+Update this file whenever project state changes materially; it is a log, not a rulebook.
+
+_Last updated: 2026-12-25, after Step 1 (bootstrap) and while PR #2 was in review._
+
+## 1. Current state
+
+| Item                             | State                                                                                                                                                                                      |
+| :------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Repo                             | public, MIT, `main` protected by ruleset `default` (PRs required, linear history, no force-push, required checks)                                                                          |
+| Phase −1 (repo hardening)        | merged — PR #1: gitleaks CI, hygiene job, governance files, `AGENTS.md`                                                                                                                    |
+| Step 1 (bootstrap)               | PR #2: toolchain + lockfile, CI build/audit gates, smoke test                                                                                                                              |
+| Phase 1 (sandboxed DB + catalog) | not started — next per `PLAN.md`                                                                                                                                                           |
+| Required CI contexts on `main`   | `Secret scan (gitleaks)`, `Repo hygiene`, `Build verify`, `Dependency audit`                                                                                                               |
+| Local env                        | Windows + PowerShell, Node 22.17; `gitleaks` is NOT installed locally (download from GitHub releases into the approved temp dir; CI is the authoritative gate)                             |
+| GitHub admin settings            | private vuln reporting ON; Dependabot alerts + security updates ON; secret scanning + push protection ON; wiki OFF; non-provider patterns + validity checks still OFF (optional hardening) |
+
+## 2. Decision log
+
+- **2026-12-23** — MIT license; public repo; author email = GitHub noreply.
+- **2026-12-25** — Phase −1 scope: SHA-pinned actions, gitleaks, Dependabot with 7-day cooldown, `permissions: contents: read`.
+- **2026-12-25** — MCP HTTP adapter: `@modelcontextprotocol/node` wrapping core `createMcpHandler`, configured `legacy: 'reject'` (strict 2026-07-28; 2025-era traffic refused).
+- **2026-12-25** — Linter: Biome (not ESLint). TypeScript pinned `^5.9.3`; registry `latest` is the 7.x native line — deliberate hold, revisit as an upgrade candidate.
+- **2026-12-25** — `LIMIT` enforcement: `pg` cursor row cap (fetch `max_row_limit + 1`, truncate, kill cursor). NOT SQL wrapping or deparser rewriting (duplicate-column and ORDER-BY hazards).
+- **2026-12-25** — MRTR `requestState`: SDK `createRequestStateCodec` (HMAC-SHA256, TTL, `bind`), not hand-rolled HMAC. Codec is signed, NOT encrypted — payload must never contain secrets or PII.
+- **2026-12-25** — GitHub rulesets API in this environment: `PATCH /rulesets/{id}` returns 404; use `PUT` with the full ruleset body.
+
+## 3. Gotchas learned the hard way
+
+- **SDK protocol constants:** in `@modelcontextprotocol/server` 2.6.0, `LATEST_PROTOCOL_VERSION === '2025-11-25'` and `SUPPORTED_PROTOCOL_VERSIONS` lists 2025-era revisions only. The 2026-07-28 revision is the per-request **envelope** path served by `createMcpHandler`; classify with `isLegacyRequest` / `classifyInboundRequest`. Do not assert on header-version constants for the modern path.
+- **Strict-mode type bridge:** `@modelcontextprotocol/node`'s duck-typed `NodeIncomingMessageLike` is stricter than `node:http` under `exactOptionalPropertyTypes`. `src/http.ts` bridges field-by-field (`toAdapterRequest`). Never "fix" this with casts or suppressions.
+- **Biome 2.6:** `linter.rules.recommended` is deprecated → `rules.preset: "recommended"`. Import-name sorting and markdown table formatting come from assist/formatter actions; `npm run format` normalizes, CI `lint` only checks.
+- **Vitest 5:** project split via `test.projects` (inline configs), not the old `workspaces` field.
+- **PowerShell:** no `||` / `&&` chaining; native commands writing to stderr surface as errors even on success — trust `$LASTEXITCODE`. `gh pr checks <n> --watch --interval 15` is the reliable CI wait.
+- **Smoke test posture:** it asserts behavior (healthz 200; claim-less 2025-era `initialize` rejected with 400 + JSON-RPC error), not protocol-version string equality — see decision log above.
+
+## 4. Verification gate (run before every PR)
+
+Per `AGENTS.md` → Commands. Minimum: `npm run lint`, `npm run typecheck`, `npm test`,
+`npm audit --audit-level=high`, `gitleaks detect --source . --redact`. Raw output goes in the PR.
+
+## 5. Next steps, in order
+
+1. Land PR #2, then start **Phase 1** (`PLAN.md` splits it into three PRs):
+   a. DB sandbox — `db/init/01_roles.sql`, `02_schema.sql`, `03_seed.sql` + integration test proving `queryguard_ro` cannot write or read revoked columns.
+   b. Catalog introspection — `src/db/catalog.ts` (oid/attnum → column map, reltuples, indexes, TTL refresh).
+   c. Policy schema + loader — `src/policy/schema.ts` + `db/policy.yaml`.
+2. **Phase 2** AST firewall (three PRs) on `@libpg-query/parser` 18.x WASM, including the 40+ case adversarial suite.
+3. Open follow-ups: enable secret-scanning non-provider patterns + validity checks (admin UI);
+   decide review policy (ruleset currently requires 0 approving reviews); TypeScript 7 upgrade evaluation;
+   MRTR replay nonce store (ADR 002 candidate).
+
+## 6. Pointers
+
+- SDK v2 docs: https://ts.sdk.modelcontextprotocol.io/v2/ · spec: https://modelcontextprotocol.io/specification/2026-07-28
+- Postgres parser grammar: `@libpg-query/parser` (Postgres C parser compiled to WASM)
+- Never file public issues for vulnerabilities — see `SECURITY.md`.
