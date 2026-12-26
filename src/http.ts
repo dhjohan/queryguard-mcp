@@ -1,4 +1,4 @@
-import { createServer, type IncomingMessage, type Server } from 'node:http';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import {
   localhostHostValidation,
   localhostOriginValidation,
@@ -7,11 +7,17 @@ import {
 } from '@modelcontextprotocol/node';
 import { createMcpHandler } from '@modelcontextprotocol/server';
 import { createQueryguardServer } from './mcp/serverFactory.js';
+import { logger } from './observability/logger.js';
 
 export interface HttpApp {
   server: Server;
   /** Tears down the MCP handler's per-request transport state. */
   close: () => Promise<void>;
+}
+
+export interface HttpAppOptions {
+  /** Resolves true when Postgres is reachable; omitted means "not ready". */
+  readinessCheck?: () => Promise<boolean>;
 }
 
 /**
@@ -36,21 +42,39 @@ function toAdapterRequest(req: IncomingMessage): NodeIncomingMessageLike {
 }
 
 /**
- * Composes the HTTP surface: a liveness endpoint plus the stateless
+ * Composes the HTTP surface: liveness/readiness endpoints plus the stateless
  * 2026-07-28 MCP endpoint (`legacy: 'reject'` — 2025-era traffic is refused
  * with the unsupported-protocol-version error). Host/Origin guards run in
- * front of the MCP route; `/healthz` stays open for liveness probes.
+ * front of the MCP route; `/healthz` and `/readyz` stay open for probes.
  */
-export function createHttpApp(): HttpApp {
+export function createHttpApp(options: HttpAppOptions = {}): HttpApp {
+  const { readinessCheck } = options;
   const handler = createMcpHandler(createQueryguardServer, { legacy: 'reject' });
   const nodeHandler = toNodeHandler(handler);
   const validateHost = localhostHostValidation();
   const validateOrigin = localhostOriginValidation();
 
+  const handleReadiness = async (res: ServerResponse): Promise<void> => {
+    let ready = false;
+    if (readinessCheck) {
+      try {
+        ready = await readinessCheck();
+      } catch (error) {
+        logger.error({ err: error }, 'readiness check threw');
+      }
+    }
+    res.writeHead(ready ? 200 : 503, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ status: ready ? 'ready' : 'not_ready' }));
+  };
+
   const server = createServer((req, res) => {
     if (req.url === '/healthz') {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ status: 'ok' }));
+      return;
+    }
+    if (req.url === '/readyz') {
+      void handleReadiness(res);
       return;
     }
     if (!validateHost(req, res)) {

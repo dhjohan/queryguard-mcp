@@ -13,18 +13,19 @@ Step 1 (bootstrap) landed: toolchain, lockfile, CI build/audit jobs, first passi
 
 ## Commands
 
-| Task                   | Command                                                                        |
-| :--------------------- | :----------------------------------------------------------------------------- |
-| Inspect before staging | `git status --short`, then `git diff --cached` — mandatory before every commit |
-| Secret scan            | `gitleaks detect --source . --redact` (CI runs this on every push/PR)          |
-| Install (clean)        | `npm ci` (never `npm install` in CI; the lockfile is the source of truth)      |
-| Lint / format check    | `npm run lint` (fix: `npm run format`)                                         |
-| Typecheck              | `npm run typecheck` (strict TS, `noUncheckedIndexedAccess`)                    |
-| Unit tests             | `npm test`                                                                     |
-| Integration tests      | `npm run test:integration` (needs the docker-compose Postgres — Phase 1)       |
-| Build                  | `npm run build`                                                                |
-| Dependency audit       | `npm audit --audit-level=high` (CI blocks high+)                               |
-| Agent-file budget      | `AGENTS.md` stays under 150 lines                                              |
+| Task                   | Command                                                                         |
+| :--------------------- | :------------------------------------------------------------------------------ |
+| Inspect before staging | `git status --short`, then `git diff --cached` — mandatory before every commit  |
+| Secret scan            | `gitleaks detect --source . --redact` (CI runs this on every push/PR)           |
+| Install (clean)        | `npm ci` (never `npm install` in CI; the lockfile is the source of truth)       |
+| Lint / format check    | `npm run lint` (fix: `npm run format`)                                          |
+| Typecheck              | `npm run typecheck` (strict TS, `noUncheckedIndexedAccess`)                     |
+| Unit tests             | `npm test`                                                                      |
+| Sandbox DB             | `docker compose up -d --wait` (Postgres :5432; `docker compose down -v` resets) |
+| Integration tests      | `npm run test:integration` (needs `docker compose up -d --wait`)                |
+| Build                  | `npm run build`                                                                 |
+| Dependency audit       | `npm audit --audit-level=high` (CI blocks high+)                                |
+| Agent-file budget      | `AGENTS.md` stays under 150 lines                                               |
 
 ## Architecture & boundaries
 
