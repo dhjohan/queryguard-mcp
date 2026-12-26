@@ -5,6 +5,7 @@ Single source of truth for AI coding agents and human contributors in this repos
 ## What this is
 
 **queryguard-mcp** — a stateless Model Context Protocol (MCP) server that fronts read-only PostgreSQL access with defense-in-depth: a SQL AST firewall, EXPLAIN cost-budget preflight, catalog-backed PII masking, stateless human-in-the-loop approval (`requestState`), and a least-privilege Postgres role. Targets MCP spec revision `2026-07-28`.
+Project docs: `ARCHITECTURE.md` (design), `PLAN.md` (roadmap), `HANDOFF.md` (state & decisions).
 
 ## Build state
 
