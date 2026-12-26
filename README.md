@@ -22,7 +22,7 @@ column-level revokes) as the final backstop.
 | :---- | :-------------------------------------------------------------- | :---------------- |
 | 0     | Repo hardening: secret scanning, CI gates, governance           | ✅ merged (PR #1) |
 | 0.5   | Bootstrap: toolchain, lockfile, CI build/audit jobs, smoke test | ✅ merged (PR #2) |
-| 1     | Sandboxed DB + catalog introspection                            | ⏳                |
+| 1     | Sandboxed DB + catalog introspection                            | 🚧 1a merged (#6) |
 | 2     | SQL AST firewall                                                | ⏳                |
 | 3     | Cost budgets + PII redactor                                     | ⏳                |
 | 4     | Stateless MCP server (tools/resources)                          | ⏳                |
@@ -34,6 +34,7 @@ column-level revokes) as the final backstop.
 
 ```bash
 cp .env.example .env   # fill in locally; never commit
+docker compose up -d --wait   # Postgres sandbox on :5432
 npm ci
 npm run dev            # liveness: http://localhost:3000/healthz
 ```
@@ -42,6 +43,7 @@ npm run dev            # liveness: http://localhost:3000/healthz
 
 ```bash
 npm run lint && npm run typecheck && npm test && npm audit --audit-level=high
+docker compose up -d --wait && npm run test:integration
 ```
 
 ## Security
