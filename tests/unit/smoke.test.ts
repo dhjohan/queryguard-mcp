@@ -32,6 +32,12 @@ describe('http surface', () => {
     expect(await response.json()).toEqual({ status: 'ok' });
   });
 
+  it('reports not_ready on /readyz when no database probe is configured', async () => {
+    const response = await fetch(`${baseUrl}/readyz`);
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ status: 'not_ready' });
+  });
+
   it('rejects 2025-era initialize traffic on the strict endpoint', async () => {
     const response = await fetch(`${baseUrl}/mcp`, {
       method: 'POST',
