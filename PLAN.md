@@ -1,0 +1,140 @@
+# PLAN.md
+
+Canonical implementation roadmap for `queryguard-mcp`. Supersedes the original blueprint;
+amendments agreed on 2026-12-25 are folded in (marked ✎). One step = one branch = one PR;
+each step stops at a review gate before the next begins. Rules: `AGENTS.md` ·
+design: `ARCHITECTURE.md` · state: `HANDOFF.md`.
+
+## Status board
+
+| Step     | Scope                                                            | State             |
+| :------- | :--------------------------------------------------------------- | :---------------- |
+| Phase −1 | Repo hardening: secret scanning, CI gates, governance, ruleset   | ✅ merged (PR #1) |
+| Step 1   | Bootstrap: toolchain, lockfile, CI build/audit gates, smoke test | ✅ merged (PR #2) |
+| Phase 1  | Sandboxed DB + catalog introspection                             | ⏳ next           |
+| Phase 2  | SQL AST firewall                                                 | ⏳                |
+| Phase 3  | Cost budgets + PII redactor                                      | ⏳                |
+| Phase 4  | Stateless MCP server (tools/resources)                           | ⏳                |
+| Phase 5  | Human-in-the-loop `input_required` (MRTR)                        | ⏳                |
+| Phase 6  | Auth, rate limiting, audit, metrics                              | ⏳                |
+| Phase 7  | Adversarial suite + multi-replica demo + README polish           | ⏳                |
+
+## Phase 1 — Sandboxed DB + catalog (three PRs)
+
+1. **DB sandbox.** `db/init/01_roles.sql` (`queryguard_ro`: `default_transaction_read_only=on`,
+   `statement_timeout=3000ms`, `lock_timeout=500ms`, `idle_in_transaction_session_timeout=5000ms`;
+   schema USAGE + table SELECT grants; column-level `REVOKE SELECT` on `users.password_hash`,
+   `api_keys.secret_hash`, `users.ssn_encrypted`). `02_schema.sql`: tenants/users/orders/
+   order_items/payments/audit_events/api_keys with three sensitivity tiers. `03_seed.sql`:
+   ~250k orders, ~50k audit_events, ~10k users via `generate_series`, one deliberately missing
+   index (e.g. `audit_events(event_type)`) so EXPLAIN produces real Seq Scans.
+   **Exit:** integration test as `queryguard_ro` proves `INSERT/UPDATE/DROP/pg_sleep` and
+   `SELECT password_hash` all fail natively at Postgres; `/readyz` returns 200 once the
+   pool pings.
+2. **Catalog introspection.** `src/db/catalog.ts`: startup + TTL-refreshed map of
+   `(oid, attnum) → {schema, table, column, dataType, piiRule}` and
+   `table → {reltuples, sizeBytes, indexes, columns}` from `information_schema` + `pg_catalog`.
+3. **Policy schema.** `src/policy/schema.ts` (Zod) + `db/policy.yaml`: allowed schemas,
+   denied tables, limits (`default_row_limit`, `max_row_limit`, `max_result_bytes`,
+   `statement_timeout_ms`), budgets (soft/hard total cost & rows, `block_seq_scan_over_rows`),
+   denied functions, PII rules with `strategy` + `allow_filter`. ✎ Include an explicit
+   verdict decision matrix (soft/hard × seq-scan → `ALLOW/NEEDS_CONFIRMATION/DENY`) as data,
+   not prose.
+
+## Phase 2 — SQL AST firewall (three PRs)
+
+1. **Core validation** (`src/policy/astFirewall.ts`): single-statement rule; top-level
+   `SelectStmt` only (or `ExplainStmt` wrapping one for `explain_query`; never `EXPLAIN ANALYZE`);
+   reject `intoClause`, `lockingClause`, and any DML node (`Insert/Update/Delete/Merge/Copy`)
+   anywhere including writable CTEs and subqueries; recursive walk rejecting denied schemas/
+   tables and denied/`pg_`-prefixed functions (schema-qualified, lowercased).
+2. **PII oracle + limits** ✎: reject `allow_filter: false` column references inside
+   `whereClause/havingClause/groupClause/sortClause/join predicates` and inside projection
+   `FuncCall/A_Expr` (closes the `tableID = 0` expression channel); track CTE column lineage;
+   LIMIT enforcement via ✎ `pg` cursor row cap (`max_row_limit + 1`, truncate, kill cursor) —
+   never SQL wrapping or deparser rewriting.
+3. **Adversarial unit suite** (40+ cases): stacked statements, comment-obfuscated attacks,
+   writable CTEs, `SELECT INTO`, `FOR UPDATE`, subquery smuggling, PII oracles
+   (`WHERE email LIKE 'a%'`, `ORDER BY phone`), whole-row JSON smuggling (`to_jsonb(u)`),
+   plus legitimate complex analytics that must pass (joins, windows, read-only CTEs, aggs).
+
+**Exit:** all 40+ cases deterministic; legitimate analytics pass.
+
+## Phase 3 — Cost budgets + redactor
+
+1. `src/guard/explain.ts`: recursive `Plan` traversal (`rootTotalCost`, rows, Seq Scans over
+   threshold, warnings, index hints from catalog); verdict per the Phase 1 matrix; runs inside
+   `BEGIN READ ONLY` + `SET LOCAL statement_timeout`.
+2. `src/guard/redactor.ts`: `result.fields` OID lookup → mask strategies
+   (`mask_email`, `initials`, `redact_full`, `hard_deny` panic guard); incremental
+   byte/row truncation with `{truncated, truncation_reason}`.
+3. Fixtures + unit tests: aliased emails, nested Seq Scans, cost spikes, oversized JSON.
+
+## Phase 4 — Stateless MCP server
+
+1. `src/mcp/serverFactory.ts` + `createMcpHandler(factory, { legacy: 'reject' })` wired in
+   `src/http.ts` (done in Step 1; extended here). `server/discover` with
+   `supportedVersions`, capabilities, instructions, `ttlMs`, `cacheScope`.
+2. Cacheable resources: `schema://catalog`, `schema://tables/{name}`, `policy://summary`.
+3. Tools (keep to three): `inspect_table`, `explain_query`, `execute_query` (full pipeline;
+   `resultType: "complete"` payload with columns/rows/rowCount/truncated/maskedColumns/
+   explainSummary/executionMs).
+4. HTTP integration tests: header spoofing (`-32020`), missing client capability (`-32021`),
+   unsupported version (`-32022`), cache headers.
+
+## Phase 5 — MRTR `input_required`
+
+1. ✎ Mint/verify via SDK `createRequestStateCodec` (HMAC-SHA256, TTL ~2 min, `bind` =
+   JWT `sub` + SHA-256(canonicalized SQL + limit)); payload carries only non-sensitive fields.
+2. Capability gate: emit `inputRequests` only when the client declares `elicitation.form`;
+   otherwise structured error suggesting `explain_query`/narrowing.
+3. Retry path: verify signature/expiry/`sub`/`sql_sha256`; re-run AST firewall + hard caps
+   before execution; log approval reason.
+4. Two-replica integration test (separate processes sharing only the HMAC secret); tamper,
+   expiry, cross-user replay, and swapped-SQL cases all reject.
+
+## Phase 6 — Auth, rate limiting, audit, metrics
+
+1. `src/auth/jwt.ts`: JWKS verify, `iss`, `aud` (RFC 8707), scopes per tool
+   (`schema:read`, `query:explain`, `query:execute`, `query:approve_expensive`); prefer SDK
+   bearer helpers + RFC 9728 protected-resource metadata endpoint.
+2. `src/auth/rateLimit.ts`: token bucket per `(sub, Mcp-Name)`; `429` + `Retry-After`;
+   document Redis-for-fleet caveat.
+3. `src/observability/`: pino audit record (see ARCHITECTURE §9) + Prometheus/OTel counters;
+   `/healthz` stays live; `/readyz` landed in Phase 1 with the db pool.
+
+## Phase 7 — Adversarial matrix, demo, polish
+
+1. docker-compose: Postgres + two replicas + nginx round-robin; script proves
+   discover → `input_required` (replica A) → retry `complete` (replica B), no sticky sessions.
+2. Publish the pass/fail adversarial matrix in README (stacked statements, obfuscation,
+   dangerous functions, PII oracles/aliases/JSON, hard secrets, header spoofing,
+   tampered/expired/swapped/cross-user `requestState`, wrong-audience JWT).
+3. Latency breakdown p50/p95/p99: AST parse vs EXPLAIN preflight vs execution+masking.
+4. ADRs: `001-libpg-query-wasm-over-regex.md`, `002-stateless-mrtr-hmac-request-state.md`,
+   `003-catalog-backed-pii-masking-and-oracle-defense.md`.
+5. README + 60–90 s demo GIF; one-command quickstart.
+
+## MVP cutline (if time-boxed)
+
+Keep: AST firewall + PG role hardening + EXPLAIN budgets + catalog PII masking + stateless
+2026-07-28 MCP + HMAC MRTR + basic JWT + docker compose. Defer: Prometheus scraping, OTel
+collector, multi-DB.
+
+## Known edge cases to answer in review (know cold)
+
+- `SELECT left(email, 3)` → blocked at AST projection layer (expressions have `tableID = 0`).
+- Views/CTEs wrapping PII → column lineage tracked; tables/views allowlisted in policy.
+- Why not `BEGIN READ ONLY` alone → does not stop `pg_sleep`, cross-join CPU burn, PII oracles.
+- Stale planner stats → runtime backstops (`statement_timeout`, row/byte caps) remain.
+- Valid-`requestState` replay → short TTL + `sub`/SQL binding + read-only + hard caps;
+  optional shared nonce store for strict single-use (ADR 002).
+
+## Timeline (solo, ~3–4 weeks)
+
+| Week | Focus                   |
+| :--- | :---------------------- |
+| 1    | Phase 1 + Phase 2 core  |
+| 2    | Phase 2 suite + Phase 3 |
+| 3    | Phase 4 + Phase 5       |
+| 4    | Phase 6 + Phase 7       |
