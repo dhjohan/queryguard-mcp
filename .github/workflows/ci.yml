@@ -124,3 +124,41 @@ jobs:
       # Blocking gate: high and critical advisories fail the build.
       - name: npm audit (high+)
         run: npm audit --audit-level=high
+
+  # Job name must match the ruleset-required status context exactly:
+  # "Integration tests (Postgres)". Runs the integration suite against the
+  # canonical docker-compose sandbox so CI exercises the same environment
+  # developers use locally.
+  integration-tests:
+    name: Integration tests (Postgres)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Install (lockfile-exact)
+        run: npm ci
+
+      # The compose healthcheck (pg_isready over TCP) gates --wait, and the
+      # db/init scripts (roles, schema, seed) complete before the server
+      # accepts TCP connections — healthy means seeded and ready.
+      - name: Start sandbox Postgres
+        run: docker compose up -d --wait
+
+      - name: Integration tests (Vitest)
+        run: npm run test:integration
+        env:
+          # Matches the db/init role and .env.example placeholder; the
+          # sandbox is ephemeral and this is not a secret.
+          DATABASE_URL: postgres://queryguard_ro:change_me_local_only@127.0.0.1:5432/queryguard
+
+      - name: Postgres logs on failure
+        if: failure()
+        run: docker compose logs postgres --tail 100
