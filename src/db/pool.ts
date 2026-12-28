@@ -2,8 +2,9 @@ import { Pool, type PoolConfig } from 'pg';
 import { logger } from '../observability/logger.js';
 
 /**
- * Creates the read-only Postgres pool. This module is the only place in `src/`
- * that imports `pg`; callers receive the pool or a probe closure by injection.
+ * Creates the read-only Postgres pool. This module is the only runtime place in
+ * `src/` that imports `pg`; `catalog.ts` uses type-only imports. Callers receive
+ * the pool or a probe closure by injection.
  */
 export function createDbPool(connectionString: string): Pool {
   const config: PoolConfig = {
