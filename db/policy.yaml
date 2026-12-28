@@ -1,0 +1,149 @@
+# queryguard-mcp guard policy — single source of truth for what the AST
+# firewall (Phase 2), cost preflight (Phase 3), and redactor (Phase 3)
+# enforce. Validated by src/policy/schema.ts at load time (POLICY_PATH env
+# overrides this location); unknown keys and malformed values are rejected.
+#
+# Sensitivity tiers follow ARCHITECTURE.md §6:
+#   operational  -> no rule here; visible and filterable
+#   masked PII   -> mask_* / initials strategy, allow_filter: false
+#   hard secrets -> hard_deny strategy, allow_filter: false, AND a column-level
+#                   REVOKE on the queryguard_ro role (db/init/01_roles.sql)
+
+version: 1
+
+# Schemas the firewall accepts table/function references from. Everything
+# else (pg_catalog, information_schema, pg_temp, …) is denied at the AST
+# layer; the catalog already excludes system schemas from introspection.
+schemas:
+  allowed:
+    - public
+
+# Policy-level table denies within allowed schemas, independent of the PG
+# role grants. Empty today: the sandbox exposes exactly the seeded tables,
+# and hard secrets are column-revoked at the role level instead.
+tables:
+  denied: []
+
+limits:
+  # Applied when a query carries no LIMIT of its own.
+  default_row_limit: 500
+  # Hard ceiling. Enforced as a `pg` cursor row cap (fetch max_row_limit + 1,
+  # truncate, kill cursor) — never by wrapping or rewriting the SQL.
+  max_row_limit: 5000
+  # Per-response payload cap; results truncate cleanly at this size.
+  max_result_bytes: 262144 # 256 KiB
+  # Mirrors the queryguard_ro role default (db/init/01_roles.sql). A runtime
+  # backstop: planner estimates can be stale, so the caps above stay mandatory.
+  statement_timeout_ms: 3000
+
+# EXPLAIN cost-budget zones (ARCHITECTURE.md §7). Below all soft thresholds
+# -> ALLOW; over soft but under hard -> NEEDS_CONFIRMATION (MRTR); over hard
+# -> DENY. Values are sized against the seed data (10k users, 250k orders,
+# 50k audit_events):
+budgets:
+  soft_total_cost: 5000
+  soft_rows: 100000
+  hard_total_cost: 50000
+  hard_rows: 1000000
+  # A Seq Scan over this many estimated rows is blocked outright. Sits below
+  # the orders table (250k rows) — full scans of the biggest table are denied;
+  # indexed access and smaller-table scans (users 10k, audit_events 50k) are
+  # not. Planner blowups (cross joins) estimate far above it.
+  block_seq_scan_over_rows: 100000
+
+# Denied function names, matched schema-qualified and lowercased by the AST
+# firewall, which additionally rejects every `pg_`-prefixed function
+# structurally. This list covers the rest: file/system I/O, large objects,
+# session mutators, sequence side effects, and DBI extensions.
+functions:
+  denied:
+    - pg_sleep
+    - pg_read_file
+    - pg_read_binary_file
+    - pg_ls_dir
+    - pg_stat_file
+    - lo_import
+    - lo_export
+    - lo_get
+    - lo_put
+    - set_config
+    - nextval
+    - setval
+    - pg_terminate_backend
+    - pg_cancel_backend
+    - pg_reload_conf
+    - pg_rotate_logfile
+    - pg_advisory_lock
+    - pg_advisory_unlock
+    - dblink
+    - dblink_connect
+    - dblink_exec
+
+# PII classification per column. `strategy` names the redactor mask applied
+# to output (resolved through catalog OIDs, so aliases cannot bypass it);
+# `allow_filter` must be false for every rule — a classified column used in
+# WHERE/GROUP BY/ORDER BY/JOIN predicates or projection expressions is a
+# binary-search exfiltration oracle (ARCHITECTURE.md §6). hard_deny columns
+# are also revoked at the PG role level; the redactor treats them as a panic
+# guard should one ever surface.
+pii:
+  rules:
+    - schema: public
+      table: users
+      column: email
+      strategy: mask_email
+      allow_filter: false
+    - schema: public
+      table: users
+      column: phone
+      strategy: mask_phone
+      allow_filter: false
+    - schema: public
+      table: users
+      column: full_name
+      strategy: initials
+      allow_filter: false
+    - schema: public
+      table: users
+      column: password_hash
+      strategy: hard_deny
+      allow_filter: false
+    - schema: public
+      table: users
+      column: ssn_encrypted
+      strategy: hard_deny
+      allow_filter: false
+    - schema: public
+      table: api_keys
+      column: secret_hash
+      strategy: hard_deny
+      allow_filter: false
+
+# Verdict decision matrix as data (PLAN.md Phase 1c), not prose. Rules are
+# evaluated top-to-bottom; the first rule whose `when` clauses all match the
+# query's metrics wins. Omitted (or `any`) metrics match unconditionally;
+# the final empty `when` is the catch-all ALLOW. Zone names reference the
+# budgets above:
+#   total_cost / rows: under_soft (<= soft), over_soft (> soft, <= hard),
+#                      over_hard (> hard)
+#   seq_scan_rows:     under_block (<= block_seq_scan_over_rows),
+#                      over_block (> it)
+# If no rule matches, the evaluator fails closed with DENY.
+verdict_matrix:
+  - verdict: DENY
+    when:
+      total_cost: over_hard
+  - verdict: DENY
+    when:
+      rows: over_hard
+  - verdict: DENY
+    when:
+      seq_scan_rows: over_block
+  - verdict: NEEDS_CONFIRMATION
+    when:
+      total_cost: over_soft
+  - verdict: NEEDS_CONFIRMATION
+    when:
+      rows: over_soft
+  - verdict: ALLOW
+    when: {}
