@@ -5,21 +5,21 @@ Rules live in [`AGENTS.md`](AGENTS.md) · design in [`ARCHITECTURE.md`](ARCHITEC
 roadmap in [`PLAN.md`](PLAN.md) · vulnerability reporting in [`SECURITY.md`](SECURITY.md).
 Update this file whenever project state changes materially; it is a log, not a rulebook.
 
-_Last updated: 2026-12-27 — Phase 1a merged (PR #6); Phase 1b open (PR #7, carries the canonical docs sync; PR #8 closed as superseded). PR #7 is blocked by a required `Integration tests (Postgres)` check that no workflow produces — see §1 and §2._
+_Last updated: 2026-12-28 — Phase 1 complete (1a PR #6, 1b PR #7, 1c PR #10). The `Integration tests (Postgres)` required check is now produced by `ci.yml` (PR #9), which unblocked #7. Next: Phase 2 (AST firewall)._
 
 ## 1. Current state
 
-| Item                             | State                                                                                                                                                                                                                                                                                                                     |
-| :------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Repo                             | public, MIT, `main` protected by ruleset `default` (PRs required, linear history, no force-push, required checks)                                                                                                                                                                                                         |
-| Phase −1 (repo hardening)        | merged — PR #1: gitleaks CI, hygiene job, governance files, `AGENTS.md`                                                                                                                                                                                                                                                   |
-| Step 1 (bootstrap)               | merged — PR #2: toolchain + lockfile, CI build/audit gates, smoke test                                                                                                                                                                                                                                                    |
-| Docs (HANDOFF/ARCHITECTURE/PLAN) | merged — PR #4 (replaced closed #3)                                                                                                                                                                                                                                                                                       |
-| Phase 1 (sandboxed DB + catalog) | in progress — 1a DB sandbox merged (PR #6); 1b catalog introspection in review (PR #7); 1c policy schema next                                                                                                                                                                                                             |
-| Open pull requests               | **#7** — Phase 1b catalog introspection (`src/db/catalog.ts` + tests); CI green, mergeable, no review yet; carries the canonical HANDOFF/README sync. **#8** (docs-only HANDOFF sync) — closed as superseded; content folded into #7 to avoid a HANDOFF.md merge conflict.                                                |
-| Required CI contexts on `main`   | `Secret scan (gitleaks)`, `Repo hygiene`, `Build verify`, `Dependency audit`, and `Integration tests (Postgres)`. The last is required by the ruleset but **no workflow produces it**, so it can never pass — this is why #7 (and, before it was closed, #8) sit `BLOCKED`. `ci.yml` runs lint/typecheck/unit-tests only. |
-| Local env                        | Windows + PowerShell, Node 22.17; `gitleaks` is not on PATH; a release binary is downloaded into the approved temp dir when needed (CI is the authoritative gate)                                                                                                                                                         |
-| GitHub admin settings            | private vuln reporting ON; Dependabot alerts + security updates ON; secret scanning + push protection ON; wiki OFF; non-provider patterns + validity checks still OFF (optional hardening)                                                                                                                                |
+| Item                             | State                                                                                                                                                                                                                                                      |
+| :------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Repo                             | public, MIT, `main` protected by ruleset `default` (PRs required, linear history, no force-push, required checks)                                                                                                                                          |
+| Phase −1 (repo hardening)        | merged — PR #1: gitleaks CI, hygiene job, governance files, `AGENTS.md`                                                                                                                                                                                    |
+| Step 1 (bootstrap)               | merged — PR #2: toolchain + lockfile, CI build/audit gates, smoke test                                                                                                                                                                                     |
+| Docs (HANDOFF/ARCHITECTURE/PLAN) | merged — PR #4 (replaced closed #3)                                                                                                                                                                                                                        |
+| Phase 1 (sandboxed DB + catalog) | ✅ complete — 1a DB sandbox (PR #6); 1b catalog introspection (PR #7); 1c policy schema + loader (PR #10)                                                                                                                                                  |
+| Open pull requests               | **#10** — Phase 1c policy schema + loader (`db/policy.yaml`, `src/policy/schema.ts` + tests); carries this docs sync. #7 merged; #8 closed as superseded (content folded into #7).                                                                         |
+| Required CI contexts on `main`   | `Secret scan (gitleaks)`, `Repo hygiene`, `Build verify`, `Dependency audit`, and `Integration tests (Postgres)` — all five now produced by `ci.yml`; the last since PR #9 (compose sandbox + `npm run test:integration` on every PR), which unblocked #7. |
+| Local env                        | Windows + PowerShell, Node 22.17; `gitleaks` is not on PATH; a release binary is downloaded into the approved temp dir when needed (CI is the authoritative gate)                                                                                          |
+| GitHub admin settings            | private vuln reporting ON; Dependabot alerts + security updates ON; secret scanning + push protection ON; wiki OFF; non-provider patterns + validity checks still OFF (optional hardening)                                                                 |
 
 ## 2. Decision log
 
@@ -38,6 +38,10 @@ _Last updated: 2026-12-27 — Phase 1a merged (PR #6); Phase 1b open (PR #7, car
 - **2026-12-26** — PR #7 verified against current main `c5f07e5` (Phase 1a merge); its merge base is already current, so no rebase was needed. Refresh from a fresh off-main branch + cherry-picks only if `main` advances.
 - **2026-12-27** — Docs PR #8 (HANDOFF sync) closed as superseded by #7: both branches edit `HANDOFF.md`, so merging #8 first would squash-invalidate #7's merge-base (the #3→#4 / #5→#6 hazard). #8's richer content is folded into #7's HANDOFF — one canonical doc, no conflict.
 - **2026-12-27** — Blocker: ruleset `default` requires an `Integration tests (Postgres)` status context, but `ci.yml` has no such job, so the check never runs and PR #7 sits `BLOCKED` (mergeable, 0 reviews required). PR #6 merged before this context was added. Resolution (own PR): (a) add an integration CI job running `npm run test:integration` against the docker sandbox, or (b) drop the required context until CI can produce it. Do not silently weaken the gate.
+- **2026-12-28** — Blocker resolved via option (a), PR #9: `ci.yml` gained an `Integration tests (Postgres)` job (`docker compose up -d --wait` + `npm run test:integration` against the canonical compose sandbox, explicit `DATABASE_URL`, failure-log dump). Deliberately workflow-only — no HANDOFF edits while #7 was open (the #7/#8 same-file hazard). The gate was satisfied, not weakened.
+- **2026-12-28** — PR #7 merged after `gh pr update-branch` (merge of main; zero file overlap with PR #9). The catalog integration suite ran in CI for the first time under the new job.
+- **2026-12-28** — Phase 1c (PR #10) shape decisions: `db/policy.yaml` is the single source of truth, validated by strict Zod schemas (unknown keys rejected — typos in a security file must fail loudly, not silently weaken); PII strategy enum closed to `mask_email | mask_phone | initials | redact_full | hard_deny` (resolves PLAN vs PR #7 test-name drift; Phase 3 redactor implements exactly this set); every PII rule must set `allow_filter: false` (predicate-oracle defense, ARCHITECTURE §6 — a filterable column simply gets no rule); verdict matrix is an ordered first-match-wins rule list ending in a catch-all ALLOW, evaluated fail-closed (DENY); budgets sized against the seed (`block_seq_scan_over_rows: 100000` < orders 250k, so full scans of the biggest table deny while indexed access and smaller-table scans pass).
+- **2026-12-28** — Review policy: solo maintainer merges own PRs; the ruleset intentionally requires 0 approving reviews. AGENTS.md "never merge your own PR" stands for contributors; this is the documented exception.
 
 ## 3. Gotchas learned the hard way
 
@@ -56,34 +60,26 @@ _Last updated: 2026-12-27 — Phase 1a merged (PR #6); Phase 1b open (PR #7, car
 
 Per `AGENTS.md` → Commands. Minimum: `npm run lint`, `npm run typecheck`, `npm test`,
 `npm audit --audit-level=high`, `gitleaks detect --source . --redact`. Integration
-(needs the sandbox): `docker compose up -d --wait`, then `npm run test:integration`.
-CI's Build verify runs **unit tests only**, so run integration explicitly for DB/catalog
-changes; the suite fails fast with a clear error if `:5432` is unreachable. Raw output
-goes in the PR.
+(needs the sandbox): `docker compose up -d --wait`, then `npm run test:integration` —
+CI runs it on every PR since #9, but run it locally too; the suite fails fast with a
+clear error if `:5432` is unreachable. Raw output goes in the PR.
 
 ## 5. Next steps, in order
 
-1. **Unblock the required-check gate** (see §2, 2026-12-27): decide between adding an
-   integration CI job or dropping the `Integration tests (Postgres)` requirement — as its
-   own PR. Until then #7 cannot merge.
-2. **Phase 1** (three PRs; `PLAN.md`):
-   a. ✅ DB sandbox — merged (PR #6): `db/init/01_roles.sql`, `02_schema.sql`, `03_seed.sql`,
-   `docker-compose.yml`, `src/db/pool.ts`, `/readyz`, a shared pino logger, and an
-   integration suite proving `queryguard_ro` cannot write or read revoked columns.
-   b. 🚧 Catalog introspection — open (PR #7, based on current main `c5f07e5`, no rebase
-   needed): `src/db/catalog.ts` maps `(oid, attnum)` and `schema.table` to
-   columns/indexes/reltuples/size behind a TTL snapshot with coalesced refreshes; failed
-   refreshes keep the last good snapshot. Integration tests cover revoked-column metadata
-   (readable via `pg_catalog` without SELECT), the deliberately missing
-   `audit_events(event_type)` index, caching, and expiry. CI green; awaiting review.
-   c. ⏳ Policy schema + loader — `src/policy/schema.ts` + `db/policy.yaml` (next after 1b
-   review). Must supply the catalog's `resolvePiiRule` without `src/db` importing
-   `src/policy`, and include the Phase 1 verdict matrix as data.
-3. **Phase 2** AST firewall (three PRs) on `@libpg-query/parser` 18.x WASM, including the
-   40+ case adversarial suite.
-4. Open follow-ups: enable secret-scanning non-provider patterns + validity checks (admin UI);
-   decide review policy (ruleset currently requires 0 approving reviews); TypeScript 7 upgrade
-   evaluation; MRTR replay nonce store (ADR 002 candidate).
+1. **Phase 2** AST firewall (three PRs; `PLAN.md`):
+   a. Core validation — `src/policy/astFirewall.ts` (the only `@libpg-query/parser`
+   importer): single-statement rule, top-level `SelectStmt` only (or `ExplainStmt`
+   wrapping one; never `EXPLAIN ANALYZE`), reject `intoClause`/`lockingClause`/DML
+   nodes anywhere, recursive walk rejecting denied schemas/tables/functions.
+   b. PII oracle + limits: `allow_filter: false` columns banned outside projections
+   (closes the `tableID = 0` expression channel), CTE column lineage, LIMIT via the
+   `pg` cursor row cap — never SQL wrapping.
+   c. Adversarial unit suite (40+ cases) plus legitimate complex analytics that pass.
+2. **Phase 3** cost budgets + redactor: `src/guard/explain.ts` (recursive `Plan`
+   traversal, verdict via the Phase 1c `evaluateBudgetVerdict` matrix) and
+   `src/guard/redactor.ts` (`result.fields` OID lookup → the Phase 1c strategy enum).
+3. Open follow-ups: enable secret-scanning non-provider patterns + validity checks (admin UI);
+   TypeScript 7 upgrade evaluation; MRTR replay nonce store (ADR 002 candidate).
 
 ## 6. Pointers
 
