@@ -130,6 +130,7 @@ const INDEXES_SQL = `
     ON a.attrelid = t.oid AND a.attnum = k.attnum AND NOT a.attisdropped
   WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
     AND n.nspname NOT LIKE 'pg_%'
+    AND ix.indisvalid
   GROUP BY n.nspname, t.relname, i.relname, ix.indisunique
   ORDER BY n.nspname, t.relname, i.relname
 `;
