@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
-import type { Catalog, CatalogTable } from '../db/catalog.js';
+import type { CatalogTable } from '../db/catalog.js';
 import { logger } from '../observability/logger.js';
 import {
   type BudgetMetrics,
@@ -76,7 +76,11 @@ export interface CatalogTableLookup {
 export interface PreflightDeps {
   pool: Pool;
   policy?: Policy;
-  catalog?: Catalog;
+  /**
+   * Only the `getTable` surface is needed (for index hints); a full `Catalog`
+   * is structurally compatible, so callers may pass one.
+   */
+  catalog?: CatalogTableLookup;
 }
 
 /** Result of the preflight: metrics, verdict, and supporting facts. */
@@ -237,24 +241,81 @@ function countNodes(nodes: readonly PlanNode[]): number {
   return count;
 }
 
+/** SQL reserved words that are never column names in a filter position. */
+const FILTER_SQL_KEYWORDS = new Set([
+  'AND',
+  'OR',
+  'NOT',
+  'NULL',
+  'TRUE',
+  'FALSE',
+  'IS',
+  'IN',
+  'BETWEEN',
+  'LIKE',
+  'ILIKE',
+  'SIMILAR',
+  'ANY',
+  'ALL',
+  'SOME',
+  'CASE',
+  'WHEN',
+  'THEN',
+  'ELSE',
+  'END',
+  'CAST',
+  'SELECT',
+  'FROM',
+  'WHERE',
+  'GROUP',
+  'BY',
+  'ORDER',
+  'HAVING',
+  'LIMIT',
+  'OFFSET',
+  'AS',
+  'ASC',
+  'DESC',
+  'DISTINCT',
+  'UNION',
+  'EXCEPT',
+  'INTERSECT',
+  'JOIN',
+  'ON',
+  'USING',
+  'WITH',
+  'LATERAL',
+]);
+
 /**
- * Extracts candidate filtered column names from a Postgres-rendered
- * Filter string (e.g. `(status = 'pending'::text)`). Heuristic: matches
- * simple `col = …`, comparison operators, `col IN (…)`, and
- * `col = ANY (…)` patterns.
+ * Extracts candidate filtered column names from a Postgres-rendered Filter
+ * string (e.g. `(status = 'pending'::text)`). Heuristic: string literals,
+ * quoted identifiers, and type casts are stripped first so values (e.g.
+ * `actor <> 'foo = bar'::text`) are never mistaken for columns, then every
+ * `col <comparison>`, `col IN (…)`, and `col = ANY (…)` occurrence is
+ * collected. Complex expressions are not decomposed further (documented
+ * limitation, PLAN Phase 3a decision 4).
  */
 function extractFilterColumns(filter: string): readonly string[] {
+  const sanitized = filter
+    .replace(/'(?:''|[^'])*'/g, '')
+    .replace(/"(?:[^"]*)"/g, '')
+    .replace(/::\s*[A-Za-z_][A-Za-z0-9_]*/g, '');
+
   const columns = new Set<string>();
   const patterns: RegExp[] = [
-    /([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:"[^"]*"|'[^']*'|[A-Za-z_][A-Za-z0-9_]*|-?\d+)/,
-    /([A-Za-z_][A-Za-z0-9_]*)\s*(>=|<=|<>|!=|=|>|<)\s*/,
-    /([A-Za-z_][A-Za-z0-9_]*)\s+IN\s*\(/,
-    /([A-Za-z_][A-Za-z0-9_]*)\s*=\s*ANY\s*\(/,
+    /([A-Za-z_][A-Za-z0-9_]*)\s*(?:>=|<=|<>|!=|=|>|<)\s*/g,
+    /([A-Za-z_][A-Za-z0-9_]*)\s+IN\s*\(/g,
+    /([A-Za-z_][A-Za-z0-9_]*)\s*=\s*ANY\s*\(/g,
   ];
   for (const pattern of patterns) {
-    const match = pattern.exec(filter);
-    if (match !== null && match[1] !== undefined) {
-      columns.add(match[1]);
+    let match = pattern.exec(sanitized);
+    while (match !== null) {
+      const column = match[1];
+      if (column !== undefined && !FILTER_SQL_KEYWORDS.has(column.toUpperCase())) {
+        columns.add(column);
+      }
+      match = pattern.exec(sanitized);
     }
   }
   return [...columns];
@@ -368,7 +429,23 @@ export async function runExplainPreflight(
     });
   } finally {
     if (client !== undefined) {
-      client.release();
+      try {
+        // End the read-only transaction explicitly; without this the connection
+        // returns to the pool with an open transaction (idle_in_transaction_
+        // session_timeout would eventually kill it, but not before it holds a
+        // snapshot). A failed ROLLBACK leaves the connection in an unknown
+        // state, so destroy it rather than release a dirty client.
+        await client.query('ROLLBACK');
+        client.release();
+      } catch (rollbackError) {
+        const releaseError =
+          rollbackError instanceof Error ? rollbackError : new Error(String(rollbackError));
+        logger.error(
+          { err: releaseError, code: 'db_error', sqlFingerprint },
+          'explain preflight rollback failed; destroying connection',
+        );
+        client.release(releaseError);
+      }
     }
   }
 }
