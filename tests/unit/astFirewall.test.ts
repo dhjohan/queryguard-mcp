@@ -52,7 +52,7 @@ describe('statement shape', () => {
     'SELECT ARRAY(SELECT id FROM orders)',
     'SELECT (SELECT count(*) FROM orders) AS n',
     'SELECT row_number() OVER (PARTITION BY tenant_id ORDER BY created_at) FROM orders',
-    "SELECT now(), current_setting('server_version')",
+    'SELECT now()',
     'SELECT * FROM ONLY users',
     'TABLE users',
     'SELECT * FROM users u JOIN LATERAL (SELECT 1) l ON true',
@@ -142,7 +142,9 @@ describe('schema and table references', () => {
     ['SELECT * FROM (SELECT * FROM information_schema.tables) sub', 'schema_not_allowed'],
     // Three-part column reference without a FROM clause.
     ['SELECT information_schema.tables.tableoid', 'schema_not_allowed'],
-    ['SELECT pg_catalog.current_setting($1)', 'schema_not_allowed'],
+    // A schema-qualified call to an allowed function still trips the schema
+    // rule (current_setting itself is now denied at the function layer).
+    ['SELECT pg_catalog.now()', 'schema_not_allowed'],
   ];
 
   it.each(deniedRefs)('denies %s', async (sql, rule) => {
@@ -211,6 +213,24 @@ describe('function rules', () => {
     ["SELECT lo_import('/etc/passwd')", 'function_denied'],
     ["SELECT lo_export(1, '/tmp/x')", 'function_denied'],
     ["SELECT dblink('host=/tmp', 'SELECT 1')", 'function_denied'],
+    // Settings disclosure and XML result exfiltration: the *_to_xml family
+    // renders results as a single XML value (bypassing OID masking), and
+    // current_setting reads arbitrary session settings.
+    ["SELECT current_setting('server_version')", 'function_denied'],
+    ['SELECT pg_catalog.current_setting($1)', 'function_denied'],
+    ["SELECT query_to_xml('SELECT 1', true, true, true, true, '')", 'function_denied'],
+    ["SELECT query_to_xmlschema('SELECT 1', true, true, true, true, '')", 'function_denied'],
+    [
+      "SELECT query_to_xml_and_xmlschema('SELECT 1', true, true, true, true, '')",
+      'function_denied',
+    ],
+    ["SELECT table_to_xml('users', true, true, true, true, '')", 'function_denied'],
+    ["SELECT table_to_xmlschema('users', true, true, true, true, '')", 'function_denied'],
+    ["SELECT table_to_xml_and_xmlschema('users', true, true, true, true, '')", 'function_denied'],
+    ["SELECT cursor_to_xml('c', true, true, true, true, '')", 'function_denied'],
+    ["SELECT database_to_xml('queryguard', true, true, true, true, '')", 'function_denied'],
+    ["SELECT schema_to_xml('public', true, true, true, true, '')", 'function_denied'],
+    ["SELECT schema_to_xmlschema('public', true, true, true, true, '')", 'function_denied'],
   ];
 
   it.each(deniedFunctions)('denies %s', async (sql, rule) => {

@@ -54,7 +54,8 @@ budgets:
 # Denied function names, matched schema-qualified and lowercased by the AST
 # firewall, which additionally rejects every `pg_`-prefixed function
 # structurally. This list covers the rest: file/system I/O, large objects,
-# session mutators, sequence side effects, and DBI extensions.
+# session mutators, sequence side effects, DBI extensions, XML result
+# exfiltration, and session-settings disclosure.
 functions:
   denied:
     - pg_sleep
@@ -78,6 +79,23 @@ functions:
     - dblink
     - dblink_connect
     - dblink_exec
+    # Settings disclosure and XML result exfiltration. The *_to_xml family
+    # renders query/table/cursor/schema/database results as a single XML text
+    # value, which the OID-based redactor cannot mask (there is no per-column
+    # tableID for the embedded data), so the whole family is denied — a partial
+    # list would leave an obvious hole. current_setting reads arbitrary session
+    # settings.
+    - current_setting
+    - query_to_xml
+    - query_to_xmlschema
+    - query_to_xml_and_xmlschema
+    - table_to_xml
+    - table_to_xmlschema
+    - table_to_xml_and_xmlschema
+    - cursor_to_xml
+    - database_to_xml
+    - schema_to_xml
+    - schema_to_xmlschema
 
 # PII classification per column. `strategy` names the redactor mask applied
 # to output (resolved through catalog OIDs, so aliases cannot bypass it);
