@@ -7,17 +7,17 @@ design: `ARCHITECTURE.md` · state: `HANDOFF.md`.
 
 ## Status board
 
-| Step     | Scope                                                            | State                                     |
-| :------- | :--------------------------------------------------------------- | :---------------------------------------- |
-| Phase −1 | Repo hardening: secret scanning, CI gates, governance, ruleset   | ✅ merged (PR #1)                         |
-| Step 1   | Bootstrap: toolchain, lockfile, CI build/audit gates, smoke test | ✅ merged (PR #2)                         |
-| Phase 1  | Sandboxed DB + catalog introspection                             | ✅ merged (#6, #7, #10)                   |
-| Phase 2  | SQL AST firewall                                                 | ⏳ 2a ✅ (#11) · 2b ✅ (#12) · 2c pending |
-| Phase 3  | Cost budgets + PII redactor                                      | ⏳                                        |
-| Phase 4  | Stateless MCP server (tools/resources)                           | ⏳                                        |
-| Phase 5  | Human-in-the-loop `input_required` (MRTR)                        | ⏳                                        |
-| Phase 6  | Auth, rate limiting, audit, metrics                              | ⏳                                        |
-| Phase 7  | Adversarial suite + multi-replica demo + README polish           | ⏳                                        |
+| Step     | Scope                                                            | State                     |
+| :------- | :--------------------------------------------------------------- | :------------------------ |
+| Phase −1 | Repo hardening: secret scanning, CI gates, governance, ruleset   | ✅ merged (PR #1)         |
+| Step 1   | Bootstrap: toolchain, lockfile, CI build/audit gates, smoke test | ✅ merged (PR #2)         |
+| Phase 1  | Sandboxed DB + catalog introspection                             | ✅ merged (#6, #7, #10)   |
+| Phase 2  | SQL AST firewall                                                 | ✅ merged (#11, #12, #14) |
+| Phase 3  | Cost budgets + PII redactor                                      | ⏳                        |
+| Phase 4  | Stateless MCP server (tools/resources)                           | ⏳                        |
+| Phase 5  | Human-in-the-loop `input_required` (MRTR)                        | ⏳                        |
+| Phase 6  | Auth, rate limiting, audit, metrics                              | ⏳                        |
+| Phase 7  | Adversarial suite + multi-replica demo + README polish           | ⏳                        |
 
 ## Phase 1 — Sandboxed DB + catalog (three PRs)
 
@@ -45,7 +45,7 @@ design: `ARCHITECTURE.md` · state: `HANDOFF.md`.
 
 ## Phase 2 — SQL AST firewall (three PRs)
 
-**Status:** 2a ✅ merged (PR #11) · 2b ✅ merged (PR #12) · 2c pending.
+**Status:** 2a ✅ merged (PR #11) · 2b ✅ merged (PR #12) · 2c ✅ merged (PR #14).
 
 1. **Core validation** (`src/policy/astFirewall.ts`): single-statement rule; top-level
    `SelectStmt` only (or `ExplainStmt` wrapping one for `explain_query`; never `EXPLAIN ANALYZE`);
@@ -57,7 +57,7 @@ design: `ARCHITECTURE.md` · state: `HANDOFF.md`.
    `FuncCall/A_Expr` (closes the `tableID = 0` expression channel); track CTE column lineage;
    LIMIT enforcement via ✎ `pg` cursor row cap (`max_row_limit + 1`, truncate, kill cursor) —
    never SQL wrapping or deparser rewriting.
-3. **Adversarial unit suite** (40+ cases): stacked statements, comment-obfuscated attacks,
+3. **Adversarial unit suite** (40+ cases) ✅ (PR #14): stacked statements, comment-obfuscated attacks,
    writable CTEs, `SELECT INTO`, `FOR UPDATE`, subquery smuggling, PII oracles
    (`WHERE email LIKE 'a%'`, `ORDER BY phone`), whole-row JSON smuggling (`to_jsonb(u)`),
    plus legitimate complex analytics that must pass (joins, windows, read-only CTEs, aggs).
