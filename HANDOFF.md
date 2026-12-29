@@ -5,7 +5,7 @@ Rules live in [`AGENTS.md`](AGENTS.md) · design in [`ARCHITECTURE.md`](ARCHITEC
 roadmap in [`PLAN.md`](PLAN.md) · vulnerability reporting in [`SECURITY.md`](SECURITY.md).
 Update this file whenever project state changes materially; it is a log, not a rulebook.
 
-_Last updated: 2026-12-28 — Phase 2a + 2b + 2c + Phase 3a + Phase 3b merged (PR #11, #12, #14, #16, #17). The firewall enforces single-statement SELECT shape, schema/table/function rules, PII predicate/expression oracles, and CTE/subquery lineage; the Phase 2c adversarial suite is pinned in `tests/unit/adversarial.test.ts`; `src/guard/explain.ts` (EXPLAIN cost preflight) and `src/guard/redactor.ts` (OID-based PII masking + truncation) are in place. Next: Phase 3c (fixtures + unit tests)._
+_Last updated: 2026-12-29 — Phase 2a + 2b + 2c + Phase 3a + Phase 3b merged (PR #11, #12, #14, #16, #17) with docs syncs (PR #13, #15, #18). The firewall enforces single-statement SELECT shape, schema/table/function rules, PII predicate/expression oracles, and CTE/subquery lineage; the Phase 2c adversarial suite is pinned in `tests/unit/adversarial.test.ts`; `src/guard/explain.ts` (EXPLAIN cost preflight) and `src/guard/redactor.ts` (OID-based PII masking + truncation) are in place. Next: Phase 3c (fixtures + unit tests)._
 
 ## 1. Current state
 
@@ -14,11 +14,11 @@ _Last updated: 2026-12-28 — Phase 2a + 2b + 2c + Phase 3a + Phase 3b merged (P
 | Repo                              | public, MIT, `main` protected by ruleset `default` (PRs required, linear history, no force-push, required checks)                                                                                                                                          |
 | Phase −1 (repo hardening)         | merged — PR #1: gitleaks CI, hygiene job, governance files, `AGENTS.md`                                                                                                                                                                                    |
 | Step 1 (bootstrap)                | merged — PR #2: toolchain + lockfile, CI build/audit gates, smoke test                                                                                                                                                                                     |
-| Docs (HANDOFF/ARCHITECTURE/PLAN)  | merged — PR #4 (replaced closed #3)                                                                                                                                                                                                                        |
+| Docs (HANDOFF/ARCHITECTURE/PLAN)  | merged — PR #4 (replaced closed #3); later syncs #13, #15, #18 (#8 closed as superseded)                                                                                                                                                                   |
 | Phase 1 (sandboxed DB + catalog)  | ✅ complete — 1a DB sandbox (PR #6); 1b catalog introspection (PR #7); 1c policy schema + loader (PR #10)                                                                                                                                                  |
 | Phase 2 (SQL AST firewall)        | ✅ complete — 2a core validation (PR #11); 2b PII oracle + CTE lineage (PR #12); 2c adversarial suite (PR #14)                                                                                                                                             |
 | Phase 3 (cost budgets + redactor) | ⏳ 3a EXPLAIN preflight (PR #16); 3b redactor (PR #17); 3c fixtures + unit tests pending                                                                                                                                                                   |
-| Open pull requests                | none — Phase 3b (PR #17) merged; Phase 3c branch not yet opened                                                                                                                                                                                            |
+| Open pull requests                | none — Phase 3a/3b docs sync (PR #18) merged; Phase 3c branch not yet opened                                                                                                                                                                               |
 | Required CI contexts on `main`    | `Secret scan (gitleaks)`, `Repo hygiene`, `Build verify`, `Dependency audit`, and `Integration tests (Postgres)` — all five now produced by `ci.yml`; the last since PR #9 (compose sandbox + `npm run test:integration` on every PR), which unblocked #7. |
 | Local env                         | Windows + PowerShell, Node 22.17; `gitleaks` is not on PATH; a release binary is downloaded into the approved temp dir when needed (CI is the authoritative gate)                                                                                          |
 | GitHub admin settings             | private vuln reporting ON; Dependabot alerts + security updates ON; secret scanning + push protection ON; wiki OFF; non-provider patterns + validity checks still OFF (optional hardening)                                                                 |
@@ -61,6 +61,7 @@ _Last updated: 2026-12-28 — Phase 2a + 2b + 2c + Phase 3a + Phase 3b merged (P
 - **Catalog metadata vs column privileges:** `pg_catalog`/`pg_attribute` are readable, so the catalog lists `password_hash`/`secret_hash` even though `queryguard_ro` cannot SELECT them. That is intended; masking uses OIDs, not values.
 - **`pg` bigint/array parsing:** `reltuples`/`size_bytes` arrive as strings (coerce with `Number`); `array_agg` over `name` needs an explicit `::text[]` cast or node-postgres returns an array literal string.
 - **Generated `dist/` and local lint:** `biome ci .` includes `dist/`; stale build output can fail local formatting even when `src/` is clean. CI lints before build on a fresh checkout, and `dist/` is gitignored — clear/regenerate it when a local lint failure is dist-only.
+- **`gh pr merge` moves the local checkout:** merging with `gh pr merge --squash --delete-branch` can leave the local checkout on `main` (fast-forwarded to origin/main), so a subsequent commit silently lands on `main` — a hard AGENTS.md violation. Always run `git status -sb` (or `git branch --show-current`) before committing. If it happens: `git branch <feature>` at HEAD, `git reset --hard origin/main`, `git checkout <feature>`, then push. Hit twice while landing #16–#18 (the Phase 3b code commit and the Phase 3 docs-sync commit).
 
 ## 4. Verification gate (run before every PR)
 
@@ -72,7 +73,7 @@ clear error if `:5432` is unreachable. Raw output goes in the PR.
 
 ## 5. Next steps, in order
 
-1. **Phase 2** AST firewall (three PRs; `PLAN.md`) — 2a ✅ (PR #11), 2b ✅ (PR #12):
+1. **Phase 2** AST firewall (three PRs; `PLAN.md`) — 2a ✅ (PR #11), 2b ✅ (PR #12), 2c ✅ (PR #14):
    a. Core validation — ✅ done (PR #11).
    b. PII oracle + limits — ✅ done (PR #12): bare PII projections allowed (OID-maskable);
    predicate/expression oracles rejected; CTE/subquery lineage via target-list analysis.
@@ -82,8 +83,9 @@ clear error if `:5432` is unreachable. Raw output goes in the PR.
    `evaluateBudgetVerdict` matrix, `BEGIN READ ONLY` + `SET LOCAL statement_timeout`);
    3b redactor ✅ (PR #17) — `src/guard/redactor.ts` (`result.fields` OID lookup →
    the Phase 1c strategy enum, mask strategies, row/byte truncation);
-   3c fixtures + unit tests pending.
-3. Open follow-ups: enable secret-scanning non-provider patterns + validity checks (admin UI);
+   3c fixtures + unit tests pending — next up.
+3. **Phase 4** stateless MCP server (tools/resources; `PLAN.md`) — pending, starts after Phase 3c.
+4. Open follow-ups: enable secret-scanning non-provider patterns + validity checks (admin UI);
    TypeScript 7 upgrade evaluation; MRTR replay nonce store (ADR 002 candidate).
 
 ## 6. Pointers
