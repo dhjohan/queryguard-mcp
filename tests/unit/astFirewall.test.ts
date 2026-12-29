@@ -174,6 +174,29 @@ describe('schema and table references', () => {
     const strict: Policy = { ...policy, tables: { denied: ['public.audit_events'] } };
     await deny('SELECT * FROM audit_events', 'table_denied', strict);
   });
+
+  it('does not let a later CTE name shadow a denied base table (forward reference)', async () => {
+    const strict: Policy = { ...policy, tables: { denied: ['audit_events'] } };
+    // `audit_events` is referenced inside the first CTE's body, before a CTE
+    // named `audit_events` is defined. Postgres resolves that forward
+    // reference to the base table, so the deny must still fire.
+    await deny(
+      'WITH t AS (SELECT * FROM audit_events), audit_events AS (SELECT 1) SELECT * FROM t',
+      'table_denied',
+      strict,
+    );
+  });
+
+  it('still allows a CTE that legitimately shares a denied table name', async () => {
+    const strict: Policy = { ...policy, tables: { denied: ['audit_events'] } };
+    // The CTE shadows the base table for unqualified references, so no
+    // base-table access occurs and the deny does not apply.
+    await allow('WITH audit_events AS (SELECT 1 AS id) SELECT * FROM audit_events', strict);
+    await allow(
+      'WITH audit_events AS (SELECT 1 AS id), t AS (SELECT * FROM audit_events) SELECT * FROM t',
+      strict,
+    );
+  });
 });
 
 describe('function rules', () => {
