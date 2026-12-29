@@ -268,4 +268,55 @@ describe('Phase 3b — redactor unit suite', () => {
     expect(Object.getOwnPropertyDescriptor(masked, '__proto__')?.value).toBe('u***@example.com');
     expect(Object.getPrototypeOf(masked)).toBe(Object.prototype);
   });
+
+  it('masks each PII strategy through an output alias (OID-based, alias-resistant)', async () => {
+    const tableOid = 16396;
+    const columns = new Map<string, CatalogColumn>([
+      [`${tableOid}:3`, column(tableOid, 3, 'public', 'users', 'email', 'mask_email')],
+      [`${tableOid}:4`, column(tableOid, 4, 'public', 'users', 'phone', 'mask_phone')],
+      [`${tableOid}:5`, column(tableOid, 5, 'public', 'users', 'full_name', 'initials')],
+      [`${tableOid}:9`, column(tableOid, 9, 'public', 'users', 'ssn_encrypted', 'redact_full')],
+    ]);
+    const deps = { policy, catalog: fakeCatalog(columns) };
+    // Output column names are arbitrary aliases; masking resolves by OID, so
+    // the alias cannot bypass it.
+    const result = await redactResult(
+      {
+        fields: [
+          { name: 'c1', tableID: tableOid, columnID: 3 },
+          { name: 'c2', tableID: tableOid, columnID: 4 },
+          { name: 'c3', tableID: tableOid, columnID: 5 },
+          { name: 'c4', tableID: tableOid, columnID: 9 },
+        ],
+        rows: [{ c1: 'user1@example.com', c2: '+15550001234', c3: 'User One', c4: 'secret' }],
+      },
+      deps,
+    );
+    expect(result.rows[0]).toEqual({
+      c1: 'u***@example.com',
+      c2: '***-***-1234',
+      c3: 'U O',
+      c4: '[redacted]',
+    });
+    expect(result.maskedColumns).toEqual([
+      'public.users.email',
+      'public.users.phone',
+      'public.users.full_name',
+      'public.users.ssn_encrypted',
+    ]);
+  });
+
+  it('truncates a row whose nested JSON payload is oversized', async () => {
+    const deps = { policy, catalog: fakeCatalog(new Map()) };
+    // A jsonb-style nested value serializes into the row's byte cost; once the
+    // payload exceeds max_result_bytes the row is dropped (byte_cap).
+    const doc = { blob: 'z'.repeat(policy.limits.max_result_bytes), nested: { a: 1 } };
+    const result = await redactResult(
+      { fields: [{ name: 'doc', tableID: 0, columnID: 0 }], rows: [{ doc }] },
+      deps,
+    );
+    expect(result.rows).toEqual([]);
+    expect(result.truncated).toBe(true);
+    expect(result.truncation_reason).toBe('byte_cap');
+  });
 });

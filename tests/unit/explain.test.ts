@@ -14,7 +14,12 @@ import {
   type SeqScanNode,
 } from '../../src/guard/explain.js';
 import { logger } from '../../src/observability/logger.js';
-import { loadPolicy } from '../../src/policy/schema.js';
+import {
+  type BudgetMetrics,
+  type BudgetVerdict,
+  evaluateBudgetVerdict,
+  loadPolicy,
+} from '../../src/policy/schema.js';
 
 const policy = loadPolicy(fileURLToPath(new URL('../../db/policy.yaml', import.meta.url)));
 
@@ -75,6 +80,113 @@ const joinRow = [
     ],
   },
 ];
+
+// Phase 3c fixtures — realistic EXPLAIN (FORMAT JSON) plan trees exercised
+// through the full verdict pipeline (parse → Seq Scans → metrics → verdict).
+
+// A Hash Join whose inner child is a 250k-row Seq Scan: the Seq Scan exceeds
+// block_seq_scan_over_rows, so the plan denies even though the root cost is
+// only over the soft threshold.
+const nestedSeqScanPlan = [
+  {
+    'QUERY PLAN': [
+      {
+        Plan: {
+          'Node Type': 'Hash Join',
+          'Total Cost': 8200.5,
+          'Plan Rows': 25000,
+          Plans: [
+            {
+              'Node Type': 'Seq Scan',
+              'Relation Name': 'orders',
+              'Total Cost': 4837,
+              'Plan Rows': 250000,
+            },
+            {
+              'Node Type': 'Index Scan',
+              'Relation Name': 'users',
+              'Total Cost': 3000,
+              'Plan Rows': 25000,
+            },
+          ],
+        },
+      },
+    ],
+  },
+];
+
+// A cheap root (Aggregate over one row) with a 250k-row Seq Scan beneath it.
+// Synthetic shape — a real PG InitPlan/SubPlan node carries "Parent
+// Relationship" / "Subplan Name" — but it validly exercises "Seq Scan under a
+// cheap root": the nested Seq Scan still denies on the block threshold.
+const seqScanUnderCheapRootPlan = [
+  {
+    'QUERY PLAN': [
+      {
+        Plan: {
+          'Node Type': 'Aggregate',
+          'Total Cost': 4900,
+          'Plan Rows': 1,
+          Plans: [
+            {
+              'Node Type': 'Seq Scan',
+              'Relation Name': 'orders',
+              'Total Cost': 4837,
+              'Plan Rows': 250000,
+            },
+          ],
+        },
+      },
+    ],
+  },
+];
+
+// An indexed plan (no Seq Scan) whose root cost spikes over hard_total_cost.
+const costSpikeIndexedPlan = [
+  {
+    'QUERY PLAN': [
+      {
+        Plan: {
+          'Node Type': 'Index Scan',
+          'Relation Name': 'orders',
+          'Total Cost': 75000,
+          'Plan Rows': 50000,
+        },
+      },
+    ],
+  },
+];
+
+// An indexed plan in the soft zone: cost over soft_total_cost but within
+// hard_total_cost, rows within soft_rows, no Seq Scan.
+const softZoneIndexedPlan = [
+  {
+    'QUERY PLAN': [
+      {
+        Plan: {
+          'Node Type': 'Index Scan',
+          'Relation Name': 'orders',
+          'Total Cost': 12500,
+          'Plan Rows': 15000,
+        },
+      },
+    ],
+  },
+];
+
+/** Runs a plan fixture through the full verdict pipeline. */
+function pipelineFor(rows: readonly unknown[]): {
+  metrics: BudgetMetrics;
+  verdict: BudgetVerdict;
+} {
+  const nodes = parseExplainPlan(rows);
+  const root = nodes[0];
+  if (root === undefined) {
+    throw new Error('fixture produced no plan nodes');
+  }
+  const metrics = computeBudgetMetrics(root, collectSeqScans(nodes));
+  return { metrics, verdict: evaluateBudgetVerdict(metrics, policy) };
+}
 
 function expectPreflightError(action: () => unknown, code: PreflightError['code']): void {
   try {
@@ -378,5 +490,31 @@ describe('Phase 3a — explain preflight unit suite', () => {
       // Only the fingerprint (never the SQL) is logged.
       expect(logged).toContain('sqlFingerprint');
     });
+  });
+});
+
+describe('Phase 3c — verdict pipeline fixtures', () => {
+  it('denies a nested Seq Scan over the block threshold', () => {
+    const { metrics, verdict } = pipelineFor(nestedSeqScanPlan);
+    expect(metrics).toEqual({ totalCost: 8200.5, rows: 25000, seqScanRows: 250000 });
+    expect(verdict).toBe('DENY');
+  });
+
+  it('denies a Seq Scan under a cheap root (nested, not root cost)', () => {
+    const { metrics, verdict } = pipelineFor(seqScanUnderCheapRootPlan);
+    expect(metrics).toEqual({ totalCost: 4900, rows: 1, seqScanRows: 250000 });
+    expect(verdict).toBe('DENY');
+  });
+
+  it('denies a cost spike over hard_total_cost', () => {
+    const { metrics, verdict } = pipelineFor(costSpikeIndexedPlan);
+    expect(metrics).toEqual({ totalCost: 75000, rows: 50000, seqScanRows: 0 });
+    expect(verdict).toBe('DENY');
+  });
+
+  it('needs confirmation in the soft cost zone', () => {
+    const { metrics, verdict } = pipelineFor(softZoneIndexedPlan);
+    expect(metrics).toEqual({ totalCost: 12500, rows: 15000, seqScanRows: 0 });
+    expect(verdict).toBe('NEEDS_CONFIRMATION');
   });
 });
