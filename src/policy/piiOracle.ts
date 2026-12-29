@@ -88,6 +88,12 @@ function buildPiiIndex(policy: Policy): PiiIndex {
 
 interface Relation {
   kind: 'base' | 'derived';
+  /**
+   * True only for relations introduced by a WITH clause. Subquery aliases are
+   * derived too, but they must never be treated as CTEs when resolving a
+   * nested `FROM <relname>` (otherwise an outer alias shadows a base table).
+   */
+  isCte: boolean;
   /** Column names carrying PII (base: from policy; derived: from lineage). */
   piiColumns: Set<string>;
   /** True when the relation has at least one PII column (whole-row leaks). */
@@ -105,11 +111,28 @@ interface Ctx {
   index: PiiIndex;
 }
 
+/** One positional output column of a SELECT, for ordinal/alias resolution. */
+interface OutputColumn {
+  name: string;
+  pii: boolean;
+}
+
 interface SelectOutcome {
   /** True when any output column carries PII (used to reject SubLinks). */
   producesPii: boolean;
   /** Names of output columns carrying PII (used for derived-relation lineage). */
   outputPiiColumns: Set<string>;
+  /** Positional output columns (bare projections), for ordinal resolution. */
+  outputColumns: OutputColumn[];
+  /** True when the target list contains a star (ordinals are unresolvable). */
+  hasStarProjection: boolean;
+}
+
+/** Output-name -> PII map plus star flag, used to validate ORDER/GROUP BY. */
+interface OutputResolution {
+  byName: Map<string, boolean>;
+  hasStar: boolean;
+  outputColumns: OutputColumn[];
 }
 
 interface ColumnRefClass {
@@ -184,7 +207,12 @@ export function validatePiiOracle(selectStmt: unknown, policy: Policy): PiiVerdi
 function analyzeSelect(select: unknown, inherited: Scope, ctx: Ctx): SelectOutcome {
   const sel = unwrapSelectNode(select);
   if (sel === undefined) {
-    return { producesPii: false, outputPiiColumns: new Set() };
+    return {
+      producesPii: false,
+      outputPiiColumns: new Set(),
+      outputColumns: [],
+      hasStarProjection: false,
+    };
   }
 
   // Scope = inherited (correlated subqueries) + this query's CTEs + FROM.
@@ -200,7 +228,11 @@ function analyzeSelect(select: unknown, inherited: Scope, ctx: Ctx): SelectOutco
         continue;
       }
       const outcome = analyzeSelect(cteRec?.ctequery, scope, ctx);
-      addRelation(scope, ctename, derivedRelation(outcome));
+      addRelation(
+        scope,
+        ctename,
+        buildDerivedRelation(outcome, true, readStringArray(cteRec?.aliascolnames)),
+      );
     }
   }
 
@@ -208,9 +240,10 @@ function analyzeSelect(select: unknown, inherited: Scope, ctx: Ctx): SelectOutco
 
   const outcome = validateProjectionsAndPredicates(sel, scope, ctx);
 
-  // Set operations: validate each branch, then the outer clauses (ORDER BY /
-  // LIMIT on the union result) against a synthetic relation of the branches'
-  // output PII columns.
+  // Set operations: each branch is validated in full. A branch that carries
+  // PII (bare projection or star) makes the combined result unmaskable — the
+  // union's result columns do not reliably inherit a single base-table OID —
+  // so the whole set operation is rejected. Non-PII set operations are allowed.
   const op = sel.op;
   if (
     typeof op === 'string' &&
@@ -223,30 +256,73 @@ function analyzeSelect(select: unknown, inherited: Scope, ctx: Ctx): SelectOutco
     const branchScope = scope;
     const larg = analyzeSelect(sel.larg, branchScope, ctx);
     const rarg = analyzeSelect(sel.rarg, branchScope, ctx);
-    const unionPii = new Set<string>([...larg.outputPiiColumns, ...rarg.outputPiiColumns]);
-    const outerScope: Scope = {
-      relations: new Map(),
-      all: [derivedRelation({ producesPii: unionPii.size > 0, outputPiiColumns: unionPii })],
-    };
-    rejectPredicate(sel.sortClause, outerScope, ctx);
-    rejectPredicate(sel.groupClause, outerScope, ctx);
-    rejectPredicate(sel.havingClause, outerScope, ctx);
-    for (const column of unionPii) {
-      outcome.outputPiiColumns.add(column);
+    if (
+      larg.producesPii ||
+      rarg.producesPii ||
+      larg.outputPiiColumns.size > 0 ||
+      rarg.outputPiiColumns.size > 0
+    ) {
+      throw new PiiRejection(
+        'pii_projection_expression',
+        'set-operation branches carry PII columns; the combined result cannot be masked by OID',
+      );
     }
-    outcome.producesPii =
-      outcome.producesPii || larg.producesPii || rarg.producesPii || unionPii.size > 0;
   }
 
   return outcome;
 }
 
-function derivedRelation(outcome: SelectOutcome): Relation {
+function derivedRelation(outcome: SelectOutcome, isCte: boolean): Relation {
   return {
     kind: 'derived',
+    isCte,
     piiColumns: outcome.outputPiiColumns,
     hasPii: outcome.outputPiiColumns.size > 0,
   };
+}
+
+/** Reads a list of `{ String: { sval } }` name nodes (CTE/subquery colnames). */
+function readStringArray(node: unknown): string[] {
+  if (!Array.isArray(node)) {
+    return [];
+  }
+  const out: string[] = [];
+  for (const item of node) {
+    const sval = asRecord(asRecord(item)?.String)?.sval;
+    if (typeof sval === 'string') {
+      out.push(sval);
+    }
+  }
+  return out;
+}
+
+/**
+ * Builds the derived relation for a CTE / subquery. When the query declares
+ * column aliases (`WITH t(x) AS …`, `… AS sub(x, y)`), the inner output column
+ * names are replaced positionally so lineage follows the new names. Star
+ * projections cannot be enumerated without a catalog, so remapping is skipped
+ * for them (name-based lineage still applies).
+ */
+function buildDerivedRelation(
+  outcome: SelectOutcome,
+  isCte: boolean,
+  colnames: readonly string[],
+): Relation {
+  if (
+    colnames.length > 0 &&
+    !outcome.hasStarProjection &&
+    outcome.outputColumns.length === colnames.length
+  ) {
+    const piiColumns = new Set<string>();
+    outcome.outputColumns.forEach((column, index) => {
+      const name = colnames[index] ?? column.name;
+      if (column.pii) {
+        piiColumns.add(name);
+      }
+    });
+    return { kind: 'derived', isCte, piiColumns, hasPii: piiColumns.size > 0 };
+  }
+  return derivedRelation(outcome, isCte);
 }
 
 function processFrom(fromClause: unknown, scope: Scope, ctx: Ctx): void {
@@ -274,6 +350,9 @@ function processFromItem(item: unknown, scope: Scope, ctx: Ctx): void {
     }
     processFromItem(join.larg, scope, ctx);
     processFromItem(join.rarg, scope, ctx);
+    if (join.isNatural === true) {
+      rejectNaturalJoin(join, scope);
+    }
     if (join.quals !== undefined) {
       rejectPredicate(join.quals, scope, ctx);
     }
@@ -284,14 +363,98 @@ function processFromItem(item: unknown, scope: Scope, ctx: Ctx): void {
   }
   if (record.RangeSubselect !== undefined) {
     const sub = asRecord(record.RangeSubselect);
-    const alias = asRecord(sub?.alias)?.aliasname;
-    if (typeof alias !== 'string') {
+    const aliasRec = asRecord(sub?.alias);
+    const alias = aliasRec?.aliasname;
+    const outcome = analyzeSelect(sub?.subquery, scope, ctx);
+    if (typeof alias === 'string') {
+      addRelation(
+        scope,
+        alias,
+        buildDerivedRelation(outcome, false, readStringArray(aliasRec?.colnames)),
+      );
+    }
+    // An aliasless subquery has no name to register, but analyzeSelect already
+    // rejected any PII predicate/expression inside it.
+    return;
+  }
+  if (record.RangeTableSample !== undefined) {
+    const sample = asRecord(record.RangeTableSample);
+    if (sample === undefined) {
       return;
     }
-    const outcome = analyzeSelect(sub?.subquery, scope, ctx);
-    addRelation(scope, alias, derivedRelation(outcome));
+    processFromItem(sample.relation, scope, ctx);
+    const finding = scanExpression(sample, scope, ctx, 'pii_predicate_oracle');
+    if (finding !== null) {
+      throw new PiiRejection(finding.rule, finding.reason);
+    }
+    return;
   }
-  // RangeFunction and other FROM items introduce no base-table PII columns.
+  // RangeFunction (LATERAL …), JsonTable (JSON_TABLE) and RangeTableFunc
+  // (XMLTABLE) yield synthetic output columns with no catalog OID, so the
+  // redactor cannot mask them; any PII flowing into their input expressions is
+  // unmaskable. Reject it (no output relation is registered).
+  if (
+    record.RangeFunction !== undefined ||
+    record.JsonTable !== undefined ||
+    record.RangeTableFunc !== undefined
+  ) {
+    const finding = scanExpression(item, scope, ctx, 'pii_projection_expression');
+    if (finding !== null) {
+      throw new PiiRejection(finding.rule, finding.reason);
+    }
+    return;
+  }
+  // Any other FROM item introduces no base-table PII columns.
+}
+
+/**
+ * NATURAL JOIN implicitly equates every same-named column of the two operands.
+ * If either operand carries PII, that implicit equality is a filter oracle, so
+ * the join is rejected. The participating relations are collected from the
+ * operand from-items (not a before/after scope diff), so CTE relations that
+ * were pre-registered are still caught.
+ */
+function rejectNaturalJoin(join: Record<string, unknown>, scope: Scope): void {
+  const keys = collectFromItemKeys(join.larg).concat(collectFromItemKeys(join.rarg));
+  for (const key of keys) {
+    const relation = scope.relations.get(key);
+    if (relation?.hasPii) {
+      throw new PiiRejection(
+        'pii_predicate_oracle',
+        `NATURAL JOIN operand '${key}' carries PII; implicit same-name column equality is an oracle`,
+      );
+    }
+  }
+}
+
+/** Relation keys (table name and/or alias) introduced by a FROM item. */
+function collectFromItemKeys(item: unknown): string[] {
+  const record = asRecord(item);
+  if (record === undefined) {
+    return [];
+  }
+  if (record.RangeVar !== undefined) {
+    const rv = asRecord(record.RangeVar);
+    const keys: string[] = [];
+    const relname = rv?.relname;
+    const alias = asRecord(rv?.alias)?.aliasname;
+    if (typeof relname === 'string') {
+      keys.push(relname);
+    }
+    if (typeof alias === 'string') {
+      keys.push(alias);
+    }
+    return keys;
+  }
+  if (record.JoinExpr !== undefined) {
+    const join = asRecord(record.JoinExpr);
+    return collectFromItemKeys(join?.larg).concat(collectFromItemKeys(join?.rarg));
+  }
+  if (record.RangeSubselect !== undefined) {
+    const alias = asRecord(asRecord(record.RangeSubselect)?.alias)?.aliasname;
+    return typeof alias === 'string' ? [alias] : [];
+  }
+  return [];
 }
 
 function registerRangeVar(rangeVar: unknown, scope: Scope, ctx: Ctx): void {
@@ -302,20 +465,25 @@ function registerRangeVar(rangeVar: unknown, scope: Scope, ctx: Ctx): void {
   }
   const alias = asRecord(rv.alias)?.aliasname;
   const key = typeof alias === 'string' ? alias : relname;
+  const schemaname = typeof rv.schemaname === 'string' ? rv.schemaname : undefined;
 
-  // A RangeVar naming a CTE references that derived relation, not a table.
-  const cte = scope.relations.get(relname);
-  if (cte !== undefined && cte.kind === 'derived') {
-    if (typeof alias === 'string' && alias !== relname) {
-      addRelation(scope, alias, cte);
+  // An unqualified name may reference a CTE defined in an enclosing scope. A
+  // schema-qualified name (public.users) always resolves to the base table —
+  // CTE names are never schema-qualified — and an outer subquery alias inherited
+  // into this scope must NOT shadow this FROM item's base table.
+  if (schemaname === undefined) {
+    const existing = scope.relations.get(relname);
+    if (existing !== undefined && existing.kind === 'derived' && existing.isCte) {
+      if (typeof alias === 'string' && alias !== relname) {
+        addRelation(scope, alias, existing);
+      }
+      return;
     }
-    return;
   }
 
-  const schemaname = typeof rv.schemaname === 'string' ? rv.schemaname : undefined;
   const schema = schemaname ?? DEFAULT_SCHEMA;
   const piiColumns = ctx.index.columnsFor(schema, relname);
-  addRelation(scope, key, { kind: 'base', piiColumns, hasPii: piiColumns.size > 0 });
+  addRelation(scope, key, { kind: 'base', isCte: false, piiColumns, hasPii: piiColumns.size > 0 });
 }
 
 // --- clause validation ------------------------------------------------------
@@ -326,7 +494,9 @@ function validateProjectionsAndPredicates(
   ctx: Ctx,
 ): SelectOutcome {
   const outputPiiColumns = new Set<string>();
+  const outputColumns: OutputColumn[] = [];
   let producesPii = false;
+  let hasStarProjection = false;
 
   const targetList = sel.targetList;
   if (Array.isArray(targetList)) {
@@ -338,28 +508,52 @@ function validateProjectionsAndPredicates(
           outputPiiColumns.add(name);
         }
       }
+      if (res.star) {
+        hasStarProjection = true;
+      }
+      if (res.column !== undefined) {
+        outputColumns.push(res.column);
+      }
     }
   }
 
+  // Output aliases and ordinals in ORDER BY / GROUP BY resolve against the
+  // target list, so they need the projection context (a bare `rejectPredicate`
+  // would miss `ORDER BY <alias-of-pii>` and `ORDER BY <ordinal-of-pii>`).
+  const resolution: OutputResolution = {
+    byName: new Map(outputColumns.map((column) => [column.name, column.pii])),
+    hasStar: hasStarProjection,
+    outputColumns,
+  };
+
   rejectPredicate(sel.whereClause, scope, ctx);
   rejectPredicate(sel.havingClause, scope, ctx);
-  rejectPredicate(sel.groupClause, scope, ctx);
-  rejectPredicate(sel.sortClause, scope, ctx);
+  rejectSortGroupClause(sel.groupClause, resolution, scope, ctx);
+  rejectSortGroupClause(sel.sortClause, resolution, scope, ctx);
   rejectPredicate(sel.distinctClause, scope, ctx);
   rejectPredicate(sel.windowClause, scope, ctx);
+  // LIMIT / OFFSET accept subqueries; a PII reference there is an oracle too.
+  rejectPredicate(sel.limitCount, scope, ctx);
+  rejectPredicate(sel.limitOffset, scope, ctx);
 
-  return { producesPii, outputPiiColumns };
+  // VALUES rows are a projection context: PII inside them is tableID-0.
+  const valuesFinding = scanExpression(sel.valuesLists, scope, ctx, 'pii_projection_expression');
+  if (valuesFinding !== null) {
+    throw new PiiRejection(valuesFinding.rule, valuesFinding.reason);
+  }
+
+  return { producesPii, outputPiiColumns, outputColumns, hasStarProjection };
 }
 
 function validateProjectionTarget(
   target: unknown,
   scope: Scope,
   ctx: Ctx,
-): { pii: boolean; outputPiiNames: string[] } {
+): { pii: boolean; outputPiiNames: string[]; star: boolean; column?: OutputColumn } {
   // The target list wraps each entry as `{ ResTarget: { val, name?, location } }`.
   const res = asRecord(asRecord(target)?.ResTarget) ?? asRecord(target);
   if (res === undefined) {
-    return { pii: false, outputPiiNames: [] };
+    return { pii: false, outputPiiNames: [], star: false };
   }
   const val = res.val;
   const alias = typeof res.name === 'string' ? res.name : undefined;
@@ -375,15 +569,26 @@ function validateProjectionTarget(
           'whole-row reference to a PII-bearing relation is not maskable',
         );
       }
-      return { pii: false, outputPiiNames: [] };
+      return {
+        pii: false,
+        outputPiiNames: [],
+        star: false,
+        column: { name: alias ?? '', pii: false },
+      };
     }
     if (classified.kind === 'star') {
-      return { pii: classified.pii, outputPiiNames: classified.piiColumnNames ?? [] };
+      return {
+        pii: classified.pii,
+        outputPiiNames: classified.piiColumnNames ?? [],
+        star: true,
+      };
     }
     const columnName = classified.columnName ?? '';
     return {
       pii: classified.pii,
       outputPiiNames: classified.pii && columnName !== '' ? [alias ?? columnName] : [],
+      star: false,
+      column: { name: alias ?? columnName, pii: classified.pii },
     };
   }
 
@@ -393,7 +598,7 @@ function validateProjectionTarget(
   if (finding !== null) {
     throw new PiiRejection(finding.rule, finding.reason);
   }
-  return { pii: false, outputPiiNames: [] };
+  return { pii: false, outputPiiNames: [], star: false, column: { name: alias ?? '', pii: false } };
 }
 
 function rejectPredicate(node: unknown, scope: Scope, ctx: Ctx): void {
@@ -421,6 +626,127 @@ function rejectUsingClause(usingClause: unknown, scope: Scope): void {
       }
     }
   }
+}
+
+/**
+ * Validates ORDER BY / GROUP BY with projection context: integer ordinals
+ * resolve against the target list, and unqualified names that match an output
+ * alias take that column's PII-ness. Everything else (base columns, sublinks,
+ * expressions, GROUPING SETS / ROLLUP / CUBE contents) falls back to the
+ * standard scope scan.
+ */
+function rejectSortGroupClause(
+  clause: unknown,
+  resolution: OutputResolution,
+  scope: Scope,
+  ctx: Ctx,
+): void {
+  const finding = scanSortGroup(clause, resolution, scope, ctx);
+  if (finding !== null) {
+    throw new PiiRejection(finding.rule, finding.reason);
+  }
+}
+
+function scanSortGroup(
+  node: unknown,
+  resolution: OutputResolution,
+  scope: Scope,
+  ctx: Ctx,
+): PiiFinding | null {
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      const finding = scanSortGroup(item, resolution, scope, ctx);
+      if (finding !== null) {
+        return finding;
+      }
+    }
+    return null;
+  }
+  const record = asRecord(node);
+  if (record === undefined) {
+    return null;
+  }
+  for (const [key, value] of Object.entries(record)) {
+    if (key === 'A_Const') {
+      const finding = checkOrdinal(value, resolution);
+      if (finding !== null) {
+        return finding;
+      }
+      continue;
+    }
+    if (key === 'ColumnRef') {
+      const finding = checkSortGroupColumnRef(value, resolution, scope, ctx);
+      if (finding !== null) {
+        return finding;
+      }
+      continue;
+    }
+    if (key === 'SubLink') {
+      const finding = checkSubLink(value, scope, ctx, 'pii_predicate_oracle');
+      if (finding !== null) {
+        return finding;
+      }
+      continue;
+    }
+    const finding = scanSortGroup(value, resolution, scope, ctx);
+    if (finding !== null) {
+      return finding;
+    }
+  }
+  return null;
+}
+
+/** An integer constant in ORDER/GROUP BY is an ordinal into the target list. */
+function checkOrdinal(aConst: unknown, resolution: OutputResolution): PiiFinding | null {
+  const ival = asRecord(asRecord(aConst)?.ival)?.ival;
+  if (typeof ival !== 'number' || !Number.isInteger(ival) || ival < 1) {
+    return null;
+  }
+  if (resolution.hasStar) {
+    return {
+      rule: 'pii_predicate_oracle',
+      reason: `ordinal ORDER/GROUP BY ${ival} is unresolvable over a star projection`,
+    };
+  }
+  const column = resolution.outputColumns[ival - 1];
+  if (column === undefined) {
+    // Out of range: PostgreSQL errors at execution; no PII column is named.
+    return null;
+  }
+  if (column.pii) {
+    return {
+      rule: 'pii_predicate_oracle',
+      reason: `ordinal ORDER/GROUP BY ${ival} references PII column '${column.name}'`,
+    };
+  }
+  return null;
+}
+
+/**
+ * Resolves a sort/group ColumnRef: a single-field name matching an output
+ * alias takes that column's PII-ness (Postgres resolves ORDER BY against the
+ * select-list names first); anything else falls back to the scope scan.
+ */
+function checkSortGroupColumnRef(
+  columnRef: unknown,
+  resolution: OutputResolution,
+  scope: Scope,
+  ctx: Ctx,
+): PiiFinding | null {
+  const fields = asRecord(columnRef)?.fields;
+  if (Array.isArray(fields) && fields.length === 1) {
+    const sval = asRecord(asRecord(fields[0])?.String)?.sval;
+    if (typeof sval === 'string' && resolution.byName.has(sval)) {
+      if (resolution.byName.get(sval)) {
+        return {
+          rule: 'pii_predicate_oracle',
+          reason: `column '${sval}' is PII (allow_filter: false)`,
+        };
+      }
+      return null;
+    }
+  }
+  return checkColumnRef(columnRef, scope, ctx, 'pii_predicate_oracle');
 }
 
 // --- expression scanning ----------------------------------------------------
@@ -473,17 +799,32 @@ function checkColumnRef(
   rule: PiiRule,
 ): PiiFinding | null {
   const classified = analyzeColumnRef(columnRef, scope, ctx);
-  if (classified.kind === 'star' || !classified.pii) {
+  if (!classified.pii) {
     return null;
   }
   if (classified.kind === 'wholerow') {
     return { rule, reason: 'whole-row reference to a PII-bearing relation' };
   }
+  // A star reached through an expression (e.g. `count(u.*)`) is not a maskable
+  // bare projection; bare top-level stars are handled by the projection pass.
+  if (classified.kind === 'star') {
+    return { rule, reason: 'star reference to a PII-bearing relation inside an expression' };
+  }
   return { rule, reason: `column '${classified.columnName ?? '?'}' is PII (allow_filter: false)` };
 }
 
 function checkSubLink(subLink: unknown, scope: Scope, ctx: Ctx, rule: PiiRule): PiiFinding | null {
-  const subselect = asRecord(subLink)?.subselect;
+  const rec = asRecord(subLink);
+  if (rec === undefined) {
+    return null;
+  }
+  // The left-hand side of `IN (SELECT …)` / `= ANY (SELECT …)` lives in
+  // testexpr; a PII column there is a predicate oracle.
+  const testFinding = scanExpression(rec.testexpr, scope, ctx, rule);
+  if (testFinding !== null) {
+    return testFinding;
+  }
+  const subselect = rec.subselect;
   if (subselect === undefined) {
     return null;
   }

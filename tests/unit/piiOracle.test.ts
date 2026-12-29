@@ -177,6 +177,129 @@ describe('EXPLAIN unwrapping', () => {
 describe('set operations', () => {
   it('allows a union over non-PII columns', () =>
     allow('SELECT id FROM users UNION SELECT user_id FROM orders'));
-  it('allows bare PII projections in both branches', () =>
-    allow('SELECT email FROM users UNION SELECT full_name FROM users'));
+  it('denies a union whose branches carry PII (result not reliably maskable)', () =>
+    deny('SELECT email FROM users UNION SELECT full_name FROM users', 'pii_projection_expression'));
+  it('denies a union where only one branch carries PII', () =>
+    deny('SELECT email FROM users UNION SELECT id FROM orders', 'pii_projection_expression'));
+});
+
+describe('IN / ANY sublink left-hand side (testexpr)', () => {
+  const cases: Array<[string, FirewallRule]> = [
+    ['SELECT * FROM users WHERE email IN (SELECT user_id FROM orders)', 'pii_predicate_oracle'],
+    ['SELECT * FROM users WHERE email = ANY (SELECT user_id FROM orders)', 'pii_predicate_oracle'],
+    ['SELECT * FROM users WHERE phone IN (SELECT user_id FROM orders)', 'pii_predicate_oracle'],
+  ];
+  it.each(cases)('denies %s', async (sql, rule) => deny(sql, rule));
+  it('allows a non-PII testexpr', () =>
+    allow('SELECT * FROM orders WHERE user_id IN (SELECT id FROM users)'));
+});
+
+describe('JSON_TABLE / XMLTABLE / LATERAL function inputs', () => {
+  const cases: Array<[string, FirewallRule]> = [
+    [
+      "SELECT jt.x FROM users u, LATERAL JSON_TABLE(to_jsonb(u.email), '$' COLUMNS (x text PATH '$')) AS jt",
+      'pii_projection_expression',
+    ],
+    [
+      "SELECT * FROM users u, LATERAL XMLTABLE('/x' PASSING u.email COLUMNS x text PATH '.') AS t",
+      'pii_projection_expression',
+    ],
+    ['SELECT * FROM users u, LATERAL unnest(ARRAY[u.email]) AS t(x)', 'pii_projection_expression'],
+  ];
+  it.each(cases)('denies %s', async (sql, rule) => deny(sql, rule));
+  it('allows JSON_TABLE over a non-PII relation', () =>
+    allow(
+      "SELECT jt.x FROM orders o, LATERAL JSON_TABLE(to_jsonb(o), '$' COLUMNS (x text PATH '$')) AS jt",
+    ));
+  it('allows LATERAL over a non-PII column', () =>
+    allow('SELECT * FROM orders o, LATERAL unnest(ARRAY[o.status]) AS t(x)'));
+});
+
+describe('LIMIT / OFFSET subquery oracles', () => {
+  const cases: Array<[string, FirewallRule]> = [
+    [
+      "SELECT id FROM users LIMIT CASE WHEN (SELECT count(*) FROM users WHERE email LIKE 'a%') > 0 THEN 1 ELSE 0 END",
+      'pii_predicate_oracle',
+    ],
+    [
+      "SELECT id FROM users OFFSET (SELECT count(*) FROM users WHERE email LIKE 'a%')",
+      'pii_predicate_oracle',
+    ],
+  ];
+  it.each(cases)('denies %s', async (sql, rule) => deny(sql, rule));
+  it('allows a constant LIMIT/OFFSET', () => allow('SELECT id FROM users LIMIT 10 OFFSET 5'));
+});
+
+describe('NATURAL JOIN oracle', () => {
+  const cases: Array<[string, FirewallRule]> = [
+    [
+      'WITH a AS (SELECT email FROM users), b AS (SELECT email FROM users) SELECT * FROM a NATURAL JOIN b',
+      'pii_predicate_oracle',
+    ],
+    [
+      'WITH c AS (SELECT email FROM users) SELECT * FROM c NATURAL JOIN c c2',
+      'pii_predicate_oracle',
+    ],
+    ['SELECT * FROM users NATURAL JOIN users u2', 'pii_predicate_oracle'],
+  ];
+  it.each(cases)('denies %s', async (sql, rule) => deny(sql, rule));
+  it('allows a NATURAL JOIN over non-PII relations', () =>
+    allow('SELECT * FROM orders NATURAL JOIN order_items'));
+});
+
+describe('CTE / subquery-alias resolution (base tables are not shadowed)', () => {
+  it('denies an inner base-table reference shadowed by an outer subquery alias', () =>
+    deny(
+      "SELECT * FROM (SELECT 1 AS x) users WHERE EXISTS (SELECT 1 FROM users WHERE email LIKE 'a%')",
+      'pii_predicate_oracle',
+    ));
+  it('resolves a schema-qualified name to the base table even when a CTE shares the name', () =>
+    deny(
+      "WITH users AS (SELECT 1 AS id) SELECT * FROM public.users u WHERE u.email LIKE 'a%'",
+      'pii_predicate_oracle',
+    ));
+});
+
+describe('ORDER BY / GROUP BY ordinal and alias resolution', () => {
+  const cases: Array<[string, FirewallRule]> = [
+    ['SELECT id, email FROM users ORDER BY 2', 'pii_predicate_oracle'],
+    ['SELECT email AS e FROM users ORDER BY e', 'pii_predicate_oracle'],
+    ['SELECT id, email FROM users GROUP BY 2', 'pii_predicate_oracle'],
+    ['SELECT * FROM users ORDER BY 3', 'pii_predicate_oracle'],
+    ['SELECT * FROM users GROUP BY GROUPING SETS ((2))', 'pii_predicate_oracle'],
+  ];
+  it.each(cases)('denies %s', async (sql, rule) => deny(sql, rule));
+  it('allows an ordinal over a non-PII explicit projection', () =>
+    allow('SELECT id, status FROM users ORDER BY 1'));
+  it('allows an out-of-range ordinal (names no column)', () =>
+    allow('SELECT id FROM users ORDER BY 2'));
+  it('allows ORDER BY a non-PII output alias', () =>
+    allow('SELECT status AS s FROM users ORDER BY s'));
+});
+
+describe('CTE / subquery column aliases (aliascolnames lineage)', () => {
+  it('denies filtering on a CTE column renamed over a PII position', () =>
+    deny(
+      "WITH t(x) AS (SELECT email FROM users) SELECT * FROM t WHERE x LIKE 'a%'",
+      'pii_predicate_oracle',
+    ));
+  it('allows a bare projection through a renamed CTE column', () =>
+    allow('WITH t(x) AS (SELECT email FROM users) SELECT x FROM t'));
+  it('denies an expression over a renamed subquery PII column', () =>
+    deny(
+      'SELECT left(sub.x, 2) FROM (SELECT email AS x FROM users) sub',
+      'pii_projection_expression',
+    ));
+});
+
+describe('VALUES rows and star-in-expression', () => {
+  it('denies a sublink returning PII inside VALUES', () =>
+    deny(
+      'SELECT * FROM (VALUES ((SELECT email FROM users LIMIT 1))) AS v(x)',
+      'pii_projection_expression',
+    ));
+  it('denies a whole-row/star reference inside an expression', () =>
+    deny('SELECT count(u.*) FROM users u', 'pii_projection_expression'));
+  it('allows count(*) (aggregate star, not a column star)', () =>
+    allow('SELECT count(*) FROM users'));
 });
