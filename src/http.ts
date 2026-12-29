@@ -68,12 +68,21 @@ export function createHttpApp(options: HttpAppOptions = {}): HttpApp {
   };
 
   const server = createServer((req, res) => {
-    if (req.url === '/healthz') {
+    // Compare only the probe pathname (ignoring any query string / fragment
+    // and a single trailing slash) so `/healthz?probe=1` still hits the
+    // liveness/readiness probe instead of falling through to the MCP handler.
+    const rawPath = req.url ?? '';
+    const cut = rawPath.search(/[?#]/);
+    let probePath = cut === -1 ? rawPath : rawPath.slice(0, cut);
+    if (probePath.length > 1 && probePath.endsWith('/')) {
+      probePath = probePath.slice(0, -1);
+    }
+    if (probePath === '/healthz') {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ status: 'ok' }));
       return;
     }
-    if (req.url === '/readyz') {
+    if (probePath === '/readyz') {
       void handleReadiness(res);
       return;
     }
