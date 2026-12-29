@@ -192,6 +192,16 @@ describe('policy schema validation', () => {
     }, 'total_cost');
   });
 
+  it('rejects a mid-list catch-all (empty `when` on a non-final rule)', () => {
+    expectRejected((policy) => {
+      policy.verdict_matrix = [
+        { verdict: 'ALLOW', when: {} },
+        { verdict: 'DENY', when: { total_cost: 'over_hard' } },
+        { verdict: 'ALLOW', when: {} },
+      ];
+    }, 'only the final');
+  });
+
   it('rejects an unsupported policy version', () => {
     expectRejected((policy) => {
       policy.version = 2;

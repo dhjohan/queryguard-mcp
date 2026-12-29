@@ -109,13 +109,31 @@ const verdictMatrixSchema = z
   .array(verdictRuleSchema)
   .min(1)
   .superRefine((matrix, ctx) => {
-    const last = matrix[matrix.length - 1];
-    if (last !== undefined && Object.keys(last.when).length > 0) {
-      ctx.addIssue({
-        code: 'custom',
-        path: [matrix.length - 1, 'when'],
-        message: 'verdict_matrix must end with a catch-all rule (empty `when`)',
-      });
+    // First-match-wins evaluation means an empty `when` is only meaningful as
+    // the FINAL catch-all; a mid-list empty `when` would match every query and
+    // shadow all later rules, so it is rejected too.
+    for (let index = 0; index < matrix.length; index++) {
+      const rule = matrix[index];
+      if (rule === undefined) {
+        continue;
+      }
+      const isLast = index === matrix.length - 1;
+      const isEmptyWhen = Object.keys(rule.when).length === 0;
+      if (isLast && !isEmptyWhen) {
+        ctx.addIssue({
+          code: 'custom',
+          path: [index, 'when'],
+          message: 'verdict_matrix must end with a catch-all rule (empty `when`)',
+        });
+      } else if (!isLast && isEmptyWhen) {
+        ctx.addIssue({
+          code: 'custom',
+          path: [index, 'when'],
+          message:
+            'only the final verdict_matrix rule may have an empty `when`; ' +
+            'a mid-list catch-all would shadow every later rule',
+        });
+      }
     }
   });
 export type VerdictMatrix = z.infer<typeof verdictMatrixSchema>;
