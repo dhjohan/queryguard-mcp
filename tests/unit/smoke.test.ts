@@ -32,6 +32,12 @@ describe('http surface', () => {
     expect(await response.json()).toEqual({ status: 'ok' });
   });
 
+  it('answers /healthz with a query string (path normalized before matching)', async () => {
+    const response = await fetch(`${baseUrl}/healthz?probe=1`);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ status: 'ok' });
+  });
+
   it('reports not_ready on /readyz when no database probe is configured', async () => {
     const response = await fetch(`${baseUrl}/readyz`);
     expect(response.status).toBe(503);
