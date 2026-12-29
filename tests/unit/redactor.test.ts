@@ -132,4 +132,140 @@ describe('Phase 3b — redactor unit suite', () => {
     expect(result.truncated).toBe(true);
     expect(result.truncation_reason).toBe('byte_cap');
   });
+
+  it('keeps a payload that fits exactly within max_result_bytes', async () => {
+    const deps = { policy, catalog: fakeCatalog(new Map()) };
+    const maxBytes = policy.limits.max_result_bytes;
+    // One row `{ id: <padding> }`: its JSON is `{"id":"<padding>"}` (padding +
+    // 9 bytes) and the `{"rows":[…]}` wrapper adds 11, so the payload is
+    // padding + 20 bytes. padding = max - 20 lands exactly on the cap.
+    const padding = 'x'.repeat(maxBytes - 20);
+    expect(Buffer.byteLength(JSON.stringify({ rows: [{ id: padding }] }), 'utf8')).toBe(maxBytes);
+    const result = await redactResult(
+      { fields: [{ name: 'id', tableID: 0, columnID: 0 }], rows: [{ id: padding }] },
+      deps,
+    );
+    expect(result.rows).toHaveLength(1);
+    expect(result.truncated).toBe(false);
+    expect(result.truncation_reason).toBeUndefined();
+  });
+
+  it('drops the row when the payload exceeds max_result_bytes by one byte', async () => {
+    const deps = { policy, catalog: fakeCatalog(new Map()) };
+    const maxBytes = policy.limits.max_result_bytes;
+    const padding = 'x'.repeat(maxBytes - 19); // payload = max + 1 byte
+    expect(Buffer.byteLength(JSON.stringify({ rows: [{ id: padding }] }), 'utf8')).toBe(
+      maxBytes + 1,
+    );
+    const result = await redactResult(
+      { fields: [{ name: 'id', tableID: 0, columnID: 0 }], rows: [{ id: padding }] },
+      deps,
+    );
+    expect(result.rows).toEqual([]);
+    expect(result.truncated).toBe(true);
+    expect(result.truncation_reason).toBe('byte_cap');
+  });
+
+  it('reports byte_cap when both caps apply (byte_cap wins)', async () => {
+    const deps = { policy, catalog: fakeCatalog(new Map()) };
+    const { max_row_limit, max_result_bytes } = policy.limits;
+    // ~69 JSON bytes per row, so max_row_limit rows overflow max_result_bytes:
+    // the row cap fires first, then the byte cap drops further.
+    const rows = Array.from({ length: max_row_limit + 10 }, () => ({ id: 'y'.repeat(60) }));
+    const result = await redactResult(
+      { fields: [{ name: 'id', tableID: 0, columnID: 0 }], rows },
+      deps,
+    );
+    expect(result.truncated).toBe(true);
+    expect(result.truncation_reason).toBe('byte_cap');
+    expect(result.rows.length).toBeLessThan(max_row_limit);
+    expect(Buffer.byteLength(JSON.stringify({ rows: result.rows }), 'utf8')).toBeLessThanOrEqual(
+      max_result_bytes,
+    );
+  });
+
+  it('dedupes maskedColumns when the same column appears twice', async () => {
+    const tableOid = 16396;
+    const columns = new Map<string, CatalogColumn>([
+      [`${tableOid}:3`, column(tableOid, 3, 'public', 'users', 'email', 'mask_email')],
+    ]);
+    const deps = { policy, catalog: fakeCatalog(columns) };
+    const result = await redactResult(
+      {
+        fields: [
+          { name: 'email', tableID: tableOid, columnID: 3 },
+          { name: 'email_copy', tableID: tableOid, columnID: 3 },
+        ],
+        rows: [{ email: 'user1@example.com', email_copy: 'user1@example.com' }],
+      },
+      deps,
+    );
+    expect(result.maskedColumns).toEqual(['public.users.email']);
+    expect(result.rows[0]).toEqual({
+      email: 'u***@example.com',
+      email_copy: 'u***@example.com',
+    });
+  });
+
+  it('redacts a redact_full column to [redacted] for string and non-string values', async () => {
+    // The shipped policy has no redact_full rule; the fake catalog assigns the
+    // strategy directly to exercise it.
+    const tableOid = 16396;
+    const columns = new Map<string, CatalogColumn>([
+      [`${tableOid}:9`, column(tableOid, 9, 'public', 'users', 'ssn_encrypted', 'redact_full')],
+      [`${tableOid}:10`, column(tableOid, 10, 'public', 'users', 'secret_hash', 'redact_full')],
+    ]);
+    const deps = { policy, catalog: fakeCatalog(columns) };
+    const result = await redactResult(
+      {
+        fields: [
+          { name: 'ssn_encrypted', tableID: tableOid, columnID: 9 },
+          { name: 'secret_hash', tableID: tableOid, columnID: 10 },
+        ],
+        rows: [{ ssn_encrypted: 'secret-value', secret_hash: 42 }],
+      },
+      deps,
+    );
+    expect(result.rows[0]).toEqual({ ssn_encrypted: '[redacted]', secret_hash: '[redacted]' });
+  });
+
+  it('passes a null hard_deny value through (panic only on a live value)', async () => {
+    const tableOid = 16396;
+    const columns = new Map<string, CatalogColumn>([
+      [`${tableOid}:7`, column(tableOid, 7, 'public', 'users', 'password_hash', 'hard_deny')],
+    ]);
+    const deps = { policy, catalog: fakeCatalog(columns) };
+    const result = await redactResult(
+      {
+        fields: [{ name: 'password_hash', tableID: tableOid, columnID: 7 }],
+        rows: [{ password_hash: null }],
+      },
+      deps,
+    );
+    expect(result.rows[0]?.password_hash).toBeNull();
+  });
+
+  it('masks a column named __proto__ without polluting the prototype', async () => {
+    const tableOid = 16396;
+    const columns = new Map<string, CatalogColumn>([
+      [`${tableOid}:3`, column(tableOid, 3, 'public', 'users', 'email', 'mask_email')],
+    ]);
+    const deps = { policy, catalog: fakeCatalog(columns) };
+    // A computed key creates an OWN `__proto__` property (the `__proto__:`
+    // literal syntax would set the prototype instead).
+    const row: Record<string, unknown> = { ['__proto__']: 'user1@example.com' };
+    const result = await redactResult(
+      { fields: [{ name: '__proto__', tableID: tableOid, columnID: 3 }], rows: [row] },
+      deps,
+    );
+    const masked = result.rows[0];
+    if (masked === undefined) {
+      throw new Error('expected a masked row');
+    }
+    expect(Object.hasOwn(masked, '__proto__')).toBe(true);
+    // Read via the descriptor: direct `__proto__` member access is (rightly)
+    // lint-flagged, and this column is intentionally tested as a plain key.
+    expect(Object.getOwnPropertyDescriptor(masked, '__proto__')?.value).toBe('u***@example.com');
+    expect(Object.getPrototypeOf(masked)).toBe(Object.prototype);
+  });
 });
