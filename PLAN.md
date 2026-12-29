@@ -7,17 +7,17 @@ design: `ARCHITECTURE.md` · state: `HANDOFF.md`.
 
 ## Status board
 
-| Step     | Scope                                                            | State                     |
-| :------- | :--------------------------------------------------------------- | :------------------------ |
-| Phase −1 | Repo hardening: secret scanning, CI gates, governance, ruleset   | ✅ merged (PR #1)         |
-| Step 1   | Bootstrap: toolchain, lockfile, CI build/audit gates, smoke test | ✅ merged (PR #2)         |
-| Phase 1  | Sandboxed DB + catalog introspection                             | ✅ merged (#6, #7, #10)   |
-| Phase 2  | SQL AST firewall                                                 | ✅ merged (#11, #12, #14) |
-| Phase 3  | Cost budgets + PII redactor                                      | ⏳                        |
-| Phase 4  | Stateless MCP server (tools/resources)                           | ⏳                        |
-| Phase 5  | Human-in-the-loop `input_required` (MRTR)                        | ⏳                        |
-| Phase 6  | Auth, rate limiting, audit, metrics                              | ⏳                        |
-| Phase 7  | Adversarial suite + multi-replica demo + README polish           | ⏳                        |
+| Step     | Scope                                                            | State                        |
+| :------- | :--------------------------------------------------------------- | :--------------------------- |
+| Phase −1 | Repo hardening: secret scanning, CI gates, governance, ruleset   | ✅ merged (PR #1)            |
+| Step 1   | Bootstrap: toolchain, lockfile, CI build/audit gates, smoke test | ✅ merged (PR #2)            |
+| Phase 1  | Sandboxed DB + catalog introspection                             | ✅ merged (#6, #7, #10)      |
+| Phase 2  | SQL AST firewall                                                 | ✅ merged (#11, #12, #14)    |
+| Phase 3  | Cost budgets + PII redactor                                      | ⏳ 3a ✅ (#16) · 3b ✅ (#17) |
+| Phase 4  | Stateless MCP server (tools/resources)                           | ⏳                           |
+| Phase 5  | Human-in-the-loop `input_required` (MRTR)                        | ⏳                           |
+| Phase 6  | Auth, rate limiting, audit, metrics                              | ⏳                           |
+| Phase 7  | Adversarial suite + multi-replica demo + README polish           | ⏳                           |
 
 ## Phase 1 — Sandboxed DB + catalog (three PRs)
 
@@ -66,10 +66,12 @@ design: `ARCHITECTURE.md` · state: `HANDOFF.md`.
 
 ## Phase 3 — Cost budgets + redactor
 
-1. `src/guard/explain.ts`: recursive `Plan` traversal (`rootTotalCost`, rows, Seq Scans over
+**Status:** 3a ✅ merged (PR #16) · 3b ✅ merged (PR #17).
+
+1. `src/guard/explain.ts` ✅ (PR #16): recursive `Plan` traversal (`rootTotalCost`, rows, Seq Scans over
    threshold, warnings, index hints from catalog); verdict per the Phase 1 matrix; runs inside
    `BEGIN READ ONLY` + `SET LOCAL statement_timeout`.
-2. `src/guard/redactor.ts`: `result.fields` OID lookup → mask strategies
+2. `src/guard/redactor.ts` ✅ (PR #17): `result.fields` OID lookup → mask strategies
    (`mask_email`, `initials`, `redact_full`, `hard_deny` panic guard); incremental
    byte/row truncation with `{truncated, truncation_reason}`.
 3. Fixtures + unit tests: aliased emails, nested Seq Scans, cost spikes, oversized JSON.
