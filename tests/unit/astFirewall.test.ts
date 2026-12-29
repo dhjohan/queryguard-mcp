@@ -66,10 +66,10 @@ describe('statement shape', () => {
     'SELECT 1;',
     'SELECT 1;;',
     '  SELECT 1  ',
-    // PII-predicate enforcement lands in Phase 2b; until then the shape
-    // firewall must not false-positive on ordinary predicates.
-    'SELECT * FROM users WHERE email LIKE $1',
+    // Non-PII predicates pass the shape firewall. PII-oracle enforcement is
+    // covered in piiOracle.test.ts (Phase 2b).
     'SELECT * FROM users WHERE id = ANY($1)',
+    'SELECT * FROM users WHERE status = $1',
   ];
 
   it.each(allowedShapes)('allows %s', async (sql) => {

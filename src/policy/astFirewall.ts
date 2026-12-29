@@ -1,4 +1,5 @@
 import { type ParseResult, parse } from '@libpg-query/parser';
+import { type PiiRule, validatePiiOracle } from './piiOracle.js';
 import type { Policy } from './schema.js';
 
 /**
@@ -17,9 +18,9 @@ import type { Policy } from './schema.js';
  *   schema-qualified names must reference allowed schemas;
  * - reports the enforced row limit (query LIMIT clamped by policy caps).
  *
- * PII-oracle enforcement (`allow_filter`) and CTE column lineage land in
- * Phase 2b; this module deliberately stops at shape, schema, table, and
- * function validation.
+ * Shape, schema, table, and function validation live here; PII-oracle
+ * enforcement (`allow_filter`, projection expressions, CTE lineage) is
+ * delegated to `./piiOracle.js` (Phase 2b), which operates on the parsed tree.
  *
  * Walk mechanics: the raw parse tree represents every node as a single-key
  * object `{ NodeType: data }`, so rules fire on the key wherever a node
@@ -43,7 +44,8 @@ export type FirewallRule =
   | 'schema_not_allowed'
   | 'table_denied'
   | 'function_denied'
-  | 'malformed_ast';
+  | 'malformed_ast'
+  | PiiRule;
 
 export interface QueryVerdict {
   verdict: 'allow' | 'deny';
@@ -132,6 +134,14 @@ export async function validateQuery(sql: string, policy: Policy): Promise<QueryV
 
   try {
     walk(rawRoot, ctx);
+    const pii = validatePiiOracle(extractSelectForPii(root), policy);
+    if (!pii.ok) {
+      return denyVerdict(
+        pii.rule ?? 'pii_predicate_oracle',
+        pii.reason ?? 'PII oracle violation',
+        ctx.tables,
+      );
+    }
     return {
       verdict: 'allow',
       tables: [...ctx.tables].sort(),
@@ -143,6 +153,17 @@ export async function validateQuery(sql: string, policy: Policy): Promise<QueryV
     }
     throw error;
   }
+}
+
+/**
+ * The SELECT subtree the PII validator analyzes: the root SELECT itself, or
+ * the inner SELECT of an `ExplainStmt` (2a already guaranteed it is one).
+ */
+function extractSelectForPii(root: TypedNode): unknown {
+  if (root.type === 'SelectStmt') {
+    return root.value;
+  }
+  return typedNode(asRecord(root.value)?.query)?.value;
 }
 
 function denyVerdict(
@@ -351,8 +372,19 @@ function checkFuncCall(value: unknown, ctx: WalkContext): void {
       `function reference has ${parts.length} name parts; expected 1 or 2`,
     );
   }
-  const name = parts.at(-1) ?? firstName;
-  const schema = parts.length === 2 ? firstName : undefined;
+  let name = parts.at(-1) ?? firstName;
+  let schema = parts.length === 2 ? firstName : undefined;
+  // A `COERCE_SQL_SYNTAX` call (e.g. `substring(... from ... for ...)`) carries
+  // an auto-filled `pg_catalog` prefix that the grammar synthesizes — the user
+  // never wrote a schema reference. Only an explicit call (or an unqualified
+  // built-in) is subject to the schema rule.
+  if (funcCall.funcformat === 'COERCE_SQL_SYNTAX' && schema === 'pg_catalog') {
+    schema = undefined;
+    name = parts[1] ?? name;
+    if (typeof name !== 'string' || name === '') {
+      throw new FirewallDenial('malformed_ast', 'function name part is not a string');
+    }
+  }
 
   // Structural deny: every pg_* function (pg_sleep, pg_read_file, ...).
   if (name.startsWith('pg_')) {
