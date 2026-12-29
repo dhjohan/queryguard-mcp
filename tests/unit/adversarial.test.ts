@@ -126,6 +126,56 @@ describe('Phase 2c — adversarial suite', () => {
       ['SELECT * FROM api_keys WHERE secret_hash IS NOT NULL', 'pii_predicate_oracle'],
       // A subquery used as a scalar in a predicate position must not smuggle PII.
       ['SELECT * FROM users WHERE id IN (SELECT password_hash FROM users)', 'pii_predicate_oracle'],
+      // Ordinal ORDER BY over a star projection is unresolvable without a
+      // catalog, so it fails closed.
+      ['SELECT * FROM users ORDER BY 2', 'pii_predicate_oracle'],
+      // Ordinal that resolves to a PII target column.
+      ['SELECT id, email FROM users ORDER BY 2', 'pii_predicate_oracle'],
+      // Output alias of a PII column used in ORDER BY.
+      ['SELECT email AS e FROM users ORDER BY e', 'pii_predicate_oracle'],
+      // IN / = ANY sublink left-hand side (testexpr) referencing PII.
+      ['SELECT * FROM users WHERE email IN (SELECT user_id FROM orders)', 'pii_predicate_oracle'],
+      [
+        'SELECT * FROM users WHERE email = ANY (SELECT user_id FROM orders)',
+        'pii_predicate_oracle',
+      ],
+      // LIMIT / OFFSET subqueries may not probe PII.
+      [
+        "SELECT id FROM users LIMIT CASE WHEN (SELECT count(*) FROM users WHERE email LIKE 'a%') > 0 THEN 1 ELSE 0 END",
+        'pii_predicate_oracle',
+      ],
+      [
+        "SELECT id FROM users OFFSET (SELECT count(*) FROM users WHERE email LIKE 'a%')",
+        'pii_predicate_oracle',
+      ],
+      // NATURAL JOIN implicitly equates same-named columns — an oracle when an
+      // operand carries PII (including CTE operands reused from scope).
+      [
+        'WITH a AS (SELECT email FROM users), b AS (SELECT email FROM users) SELECT * FROM a NATURAL JOIN b',
+        'pii_predicate_oracle',
+      ],
+      [
+        'WITH c AS (SELECT email FROM users) SELECT * FROM c NATURAL JOIN c c2',
+        'pii_predicate_oracle',
+      ],
+      // An outer subquery alias must not shadow the inner base table.
+      [
+        "SELECT * FROM (SELECT 1 AS x) users WHERE EXISTS (SELECT 1 FROM users WHERE email LIKE 'a%')",
+        'pii_predicate_oracle',
+      ],
+      // JSON_TABLE / XMLTABLE consume PII into unmaskable synthetic columns.
+      [
+        "SELECT jt.x FROM users u, LATERAL JSON_TABLE(to_jsonb(u.email), '$' COLUMNS (x text PATH '$')) AS jt",
+        'pii_projection_expression',
+      ],
+      [
+        "SELECT * FROM users u, LATERAL XMLTABLE('/x' PASSING u.email COLUMNS x text PATH '.') AS t",
+        'pii_projection_expression',
+      ],
+      // Whole-row / star reference inside an expression.
+      ['SELECT count(u.*) FROM users u', 'pii_projection_expression'],
+      // Set-operation branches carrying PII.
+      ['SELECT email FROM users UNION SELECT full_name FROM users', 'pii_projection_expression'],
     ];
 
     it.each(denyCases)('denies %s (rule: %s)', async (sql, rule) => {
@@ -156,8 +206,9 @@ describe('Phase 2c — adversarial suite', () => {
       // the redactor masks them.
       'SELECT * FROM (SELECT password_hash FROM users) sub',
       'SELECT * FROM (SELECT password_hash FROM users LIMIT 1) sub',
-      // Ordinal ORDER BY does not name a PII column.
-      'SELECT * FROM users ORDER BY 2',
+      // Ordinal ORDER BY over an explicit non-PII projection is fine; an
+      // out-of-range ordinal names no column. (An ordinal over `*` is
+      // unresolvable and denied — see the PII predicate-oracle cases.)
       'SELECT id FROM users ORDER BY 2',
       // Subquery lineage with non-PII columns.
       'SELECT * FROM users WHERE id IN (SELECT user_id FROM orders)',

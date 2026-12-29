@@ -210,63 +210,80 @@ function walk(node: unknown, ctx: WalkContext): void {
     return;
   }
   for (const [key, value] of Object.entries(record)) {
-    if (key === 'SelectStmt') {
-      checkSelectStmt(value);
-      walkSelectStmt(value, ctx);
-    } else if (key === 'ExplainStmt') {
-      checkExplainStmt(value);
-      walk(value, ctx);
-    } else if (key === 'RangeVar') {
-      checkRangeVar(value, ctx);
-      walk(value, ctx);
-    } else if (key === 'FuncCall') {
-      checkFuncCall(value, ctx);
-      walk(value, ctx);
-    } else if (key === 'ColumnRef') {
-      checkColumnRef(value, ctx);
-      walk(value, ctx);
-    } else if (key.endsWith('Stmt')) {
-      // Every other *Stmt node in the grammar is a write, DDL, or utility
-      // statement (writable CTEs, DML subqueries, ...). Fail closed.
-      throw new FirewallDenial(
-        'statement_not_allowed',
-        `'${key}' appears inside the statement; only SELECT (or EXPLAIN of a SELECT) is accepted`,
-      );
-    } else {
-      walk(value, ctx);
-    }
+    walkEntry(key, value, ctx);
   }
 }
 
-/** Enters a SELECT's subtree with its CTE names visible (scope stack). */
+/** Dispatches one `{ key: value }` AST entry to its rule check. */
+function walkEntry(key: string, value: unknown, ctx: WalkContext): void {
+  if (key === 'SelectStmt') {
+    checkSelectStmt(value);
+    walkSelectStmt(value, ctx);
+  } else if (key === 'ExplainStmt') {
+    checkExplainStmt(value);
+    walk(value, ctx);
+  } else if (key === 'RangeVar') {
+    checkRangeVar(value, ctx);
+    walk(value, ctx);
+  } else if (key === 'FuncCall') {
+    checkFuncCall(value, ctx);
+    walk(value, ctx);
+  } else if (key === 'ColumnRef') {
+    checkColumnRef(value, ctx);
+    walk(value, ctx);
+  } else if (key.endsWith('Stmt')) {
+    // Every other *Stmt node in the grammar is a write, DDL, or utility
+    // statement (writable CTEs, DML subqueries, ...). Fail closed.
+    throw new FirewallDenial(
+      'statement_not_allowed',
+      `'${key}' appears inside the statement; only SELECT (or EXPLAIN of a SELECT) is accepted`,
+    );
+  } else {
+    walk(value, ctx);
+  }
+}
+
+/**
+ * Enters a SELECT's subtree with incremental CTE scoping. Each CTE body sees
+ * its own name plus every preceding CTE name; the main query sees all of them.
+ * Postgres does not let a CTE body reference a later-defined CTE — such a name
+ * resolves to a base table — so a scope that made every CTE name visible up
+ * front would let a denied table hide behind a later CTE of the same name.
+ */
 function walkSelectStmt(value: unknown, ctx: WalkContext): void {
   const stmt = asRecord(value);
-  const cteNames = stmt === undefined ? [] : collectCteNames(stmt.withClause);
-  if (cteNames.length > 0) {
-    ctx.cteScopes.push(new Set(cteNames));
-  }
-  try {
+  if (stmt === undefined) {
     walk(value, ctx);
-  } finally {
-    if (cteNames.length > 0) {
-      ctx.cteScopes.pop();
-    }
+    return;
   }
-}
+  const ctes = asRecord(stmt.withClause)?.ctes;
+  if (!Array.isArray(ctes) || ctes.length === 0) {
+    walk(value, ctx);
+    return;
+  }
 
-function collectCteNames(withClause: unknown): string[] {
-  const ctes = asRecord(withClause)?.ctes;
-  if (!Array.isArray(ctes)) {
-    return [];
-  }
-  const names: string[] = [];
-  for (const cte of ctes) {
-    const ctename = asRecord(asRecord(cte)?.CommonTableExpr)?.ctename;
-    if (typeof ctename === 'string') {
-      names.push(ctename);
+  const scope = new Set<string>();
+  ctx.cteScopes.push(scope);
+  try {
+    for (const cte of ctes) {
+      const cteRec = asRecord(asRecord(cte)?.CommonTableExpr);
+      const ctename = cteRec?.ctename;
+      if (typeof ctename === 'string') {
+        scope.add(ctename);
+      }
+      walk(cteRec?.ctequery, ctx);
     }
+    // Main query body: every key except withClause (the CTEs were walked above
+    // with their incremental scopes).
+    for (const [key, entry] of Object.entries(stmt)) {
+      if (key === 'withClause') {
+        continue;
+      }
+      walkEntry(key, entry, ctx);
+    }
+  } finally {
+    ctx.cteScopes.pop();
   }
-  return names;
 }
 
 function inCteScope(name: string, ctx: WalkContext): boolean {
