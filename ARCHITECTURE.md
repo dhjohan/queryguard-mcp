@@ -50,8 +50,9 @@ src/
 └── observability/    logger.ts (pino), metrics.ts
 ```
 
-Exists today: `index.ts`, `http.ts`, `mcp/`. Planned (see `PLAN.md`): `guard/`, `policy/`,
-`db/`, `auth/`, `observability/`.
+Exists today: `index.ts`, `http.ts`, `mcp/`, `guard/` (explain, redactor), `policy/` (schema,
+astFirewall, piiOracle), `db/`, `observability/` (logger). Planned (see `PLAN.md`):
+`guard/mrtrState.ts`, `auth/`, `observability/metrics.ts`.
 
 Dependency direction is one-way: `mcp → guard → policy → db`. `auth` and `observability`
 are cross-cutting and hold no business logic. Violating the direction (e.g. `policy` importing

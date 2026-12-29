@@ -7,17 +7,23 @@ design: `ARCHITECTURE.md` · state: `HANDOFF.md`.
 
 ## Status board
 
-| Step     | Scope                                                            | State                        |
-| :------- | :--------------------------------------------------------------- | :--------------------------- |
-| Phase −1 | Repo hardening: secret scanning, CI gates, governance, ruleset   | ✅ merged (PR #1)            |
-| Step 1   | Bootstrap: toolchain, lockfile, CI build/audit gates, smoke test | ✅ merged (PR #2)            |
-| Phase 1  | Sandboxed DB + catalog introspection                             | ✅ merged (#6, #7, #10)      |
-| Phase 2  | SQL AST firewall                                                 | ✅ merged (#11, #12, #14)    |
-| Phase 3  | Cost budgets + PII redactor                                      | ⏳ 3a ✅ (#16) · 3b ✅ (#17) |
-| Phase 4  | Stateless MCP server (tools/resources)                           | ⏳                           |
-| Phase 5  | Human-in-the-loop `input_required` (MRTR)                        | ⏳                           |
-| Phase 6  | Auth, rate limiting, audit, metrics                              | ⏳                           |
-| Phase 7  | Adversarial suite + multi-replica demo + README polish           | ⏳                           |
+| Step     | Scope                                                            | State                             |
+| :------- | :--------------------------------------------------------------- | :-------------------------------- |
+| Phase −1 | Repo hardening: secret scanning, CI gates, governance, ruleset   | ✅ merged (PR #1)                 |
+| Step 1   | Bootstrap: toolchain, lockfile, CI build/audit gates, smoke test | ✅ merged (PR #2)                 |
+| Phase 1  | Sandboxed DB + catalog introspection                             | ✅ merged (#6, #7, #10)           |
+| Phase 2  | SQL AST firewall                                                 | ✅ merged (#11, #12, #14)         |
+| Phase 3  | Cost budgets + PII redactor                                      | ✅ 3a (#16) · 3b (#17) · 3c (#24) |
+| Phase 4  | Stateless MCP server (tools/resources)                           | ⏳                                |
+| Phase 5  | Human-in-the-loop `input_required` (MRTR)                        | ⏳                                |
+| Phase 6  | Auth, rate limiting, audit, metrics                              | ⏳                                |
+| Phase 7  | Adversarial suite + multi-replica demo + README polish           | ⏳                                |
+
+> **Post-review remediation (2026-12-29).** A third-party security review of the Phase 1–3
+> code landed six hardening PRs: #20 (PII-oracle / firewall bypasses), #21 (denied functions),
+> #22 (EXPLAIN preflight rollback + filter extraction), #23 (redactor byte cap + prototype
+> safety), #24 (Phase 3c fixtures), #25 (catalog index validity, probe-path normalization,
+> verdict-matrix catch-all). Per-PR decisions are logged in `HANDOFF.md` §2.
 
 ## Phase 1 — Sandboxed DB + catalog (three PRs)
 
@@ -66,7 +72,8 @@ design: `ARCHITECTURE.md` · state: `HANDOFF.md`.
 
 ## Phase 3 — Cost budgets + redactor
 
-**Status:** 3a ✅ merged (PR #16) · 3b ✅ merged (PR #17).
+**Status:** 3a ✅ merged (PR #16) · 3b ✅ merged (PR #17) · 3c ✅ merged (PR #24). Hardened by
+review remediation: EXPLAIN preflight #22, redactor #23.
 
 1. `src/guard/explain.ts` ✅ (PR #16): recursive `Plan` traversal (`rootTotalCost`, rows, Seq Scans over
    threshold, warnings, index hints from catalog); verdict per the Phase 1 matrix; runs inside
@@ -74,7 +81,7 @@ design: `ARCHITECTURE.md` · state: `HANDOFF.md`.
 2. `src/guard/redactor.ts` ✅ (PR #17): `result.fields` OID lookup → mask strategies
    (`mask_email`, `initials`, `redact_full`, `hard_deny` panic guard); incremental
    byte/row truncation with `{truncated, truncation_reason}`.
-3. Fixtures + unit tests: aliased emails, nested Seq Scans, cost spikes, oversized JSON.
+3. Fixtures + unit tests ✅ (PR #24): aliased emails, nested Seq Scans, cost spikes, oversized JSON.
 
 ## Phase 4 — Stateless MCP server
 
