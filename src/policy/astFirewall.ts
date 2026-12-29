@@ -1,0 +1,431 @@
+import { type ParseResult, parse } from '@libpg-query/parser';
+import type { Policy } from './schema.js';
+
+/**
+ * SQL AST firewall — Phase 2a core validation (PLAN.md).
+ *
+ * The only module in `src/` that imports the Postgres parser (the real C
+ * grammar compiled to WASM). Parses user SQL and returns a deterministic
+ * verdict before anything reaches the cost preflight or the database:
+ *
+ * - exactly one statement; top-level `SelectStmt` only, or `ExplainStmt`
+ *   wrapping one (for `explain_query`) — never `EXPLAIN ANALYZE`;
+ * - no `INTO` clause, no locking reads, and no DML/DDL/utility statement
+ *   nodes anywhere — including writable CTEs and subqueries;
+ * - table references only from allowed schemas, never from denied tables;
+ * - functions: the policy deny list plus a structural `pg_*` deny;
+ *   schema-qualified names must reference allowed schemas;
+ * - reports the enforced row limit (query LIMIT clamped by policy caps).
+ *
+ * PII-oracle enforcement (`allow_filter`) and CTE column lineage land in
+ * Phase 2b; this module deliberately stops at shape, schema, table, and
+ * function validation.
+ *
+ * Walk mechanics: the raw parse tree represents every node as a single-key
+ * object `{ NodeType: data }`, so rules fire on the key wherever a node
+ * appears — position-independent. Any key ending in `Stmt` that is not
+ * `SelectStmt`/`ExplainStmt` is rejected, which fails closed for every
+ * write/DDL/utility statement in the grammar (and for any added in future
+ * Postgres releases).
+ */
+
+/** Machine-readable block reasons, used in audit records and metrics. */
+export type FirewallRule =
+  | 'parse_error'
+  | 'empty_statement'
+  | 'multiple_statements'
+  | 'statement_not_allowed'
+  | 'explain_analyze'
+  | 'explain_query_not_select'
+  | 'select_into'
+  | 'locking_clause'
+  | 'invalid_limit'
+  | 'schema_not_allowed'
+  | 'table_denied'
+  | 'function_denied'
+  | 'malformed_ast';
+
+export interface QueryVerdict {
+  verdict: 'allow' | 'deny';
+  /** Block reason code; set only when denied. */
+  rule?: FirewallRule;
+  /** Human-readable detail; set only when denied. */
+  reason?: string;
+  /** `schema.table` references seen (also collected before a deny). */
+  tables: readonly string[];
+  /** Enforced row cap for the executor; 0 when denied. */
+  limit: number;
+}
+
+interface TypedNode {
+  type: string;
+  value: unknown;
+}
+
+interface WalkContext {
+  policy: Policy;
+  tables: Set<string>;
+  /** CTE names visible at each nesting level (innermost last). */
+  cteScopes: Set<string>[];
+}
+
+/**
+ * Unqualified names resolve through the role's search_path, which
+ * `db/init/01_roles.sql` pins to `public`. A policy that stops allowing
+ * `public` therefore denies unqualified references instead of silently
+ * re-targeting another schema.
+ */
+const DEFAULT_SCHEMA = 'public';
+
+class FirewallDenial extends Error {
+  readonly rule: FirewallRule;
+
+  constructor(rule: FirewallRule, reason: string) {
+    super(reason);
+    this.name = 'FirewallDenial';
+    this.rule = rule;
+  }
+}
+
+/**
+ * Parses `sql` and validates it against `policy`. Hostile input never
+ * throws: parse errors, stacked statements, and every rule violation come
+ * back as `deny` verdicts. Unexpected internal errors are re-thrown — a bug
+ * must surface, not silently allow or deny.
+ */
+export async function validateQuery(sql: string, policy: Policy): Promise<QueryVerdict> {
+  const ctx: WalkContext = { policy, tables: new Set(), cteScopes: [] };
+
+  let parsed: ParseResult;
+  try {
+    parsed = await parse(sql);
+  } catch (error) {
+    return denyVerdict('parse_error', describeError(error));
+  }
+
+  const stmts = parsed.stmts ?? [];
+  if (stmts.length === 0) {
+    return denyVerdict(
+      'empty_statement',
+      'no statement found (empty, whitespace, or comment-only input)',
+    );
+  }
+  if (stmts.length > 1) {
+    return denyVerdict(
+      'multiple_statements',
+      `${stmts.length} statements found; exactly one is allowed`,
+    );
+  }
+
+  const first = stmts[0];
+  const rawRoot = first?.stmt;
+  const root = typedNode(rawRoot);
+  if (root === undefined) {
+    return denyVerdict('malformed_ast', 'statement node could not be identified');
+  }
+  if (root.type !== 'SelectStmt' && root.type !== 'ExplainStmt') {
+    return denyVerdict(
+      'statement_not_allowed',
+      `'${root.type}' is not allowed; only SELECT (or EXPLAIN of a SELECT) is accepted`,
+    );
+  }
+
+  try {
+    walk(rawRoot, ctx);
+    return {
+      verdict: 'allow',
+      tables: [...ctx.tables].sort(),
+      limit: extractLimit(root, policy),
+    };
+  } catch (error) {
+    if (error instanceof FirewallDenial) {
+      return denyVerdict(error.rule, error.message, ctx.tables);
+    }
+    throw error;
+  }
+}
+
+function denyVerdict(
+  rule: FirewallRule,
+  reason: string,
+  tables: Iterable<string> = [],
+): QueryVerdict {
+  return { verdict: 'deny', rule, reason, tables: [...tables].sort(), limit: 0 };
+}
+
+function describeError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+/** The raw tree's nodes are single-key `{ NodeType: data }` objects. */
+function typedNode(node: unknown): TypedNode | undefined {
+  const record = asRecord(node);
+  if (record === undefined) {
+    return undefined;
+  }
+  const keys = Object.keys(record);
+  if (keys.length !== 1) {
+    return undefined;
+  }
+  const type = keys[0];
+  return type === undefined ? undefined : { type, value: record[type] };
+}
+
+function walk(node: unknown, ctx: WalkContext): void {
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      walk(item, ctx);
+    }
+    return;
+  }
+  const record = asRecord(node);
+  if (record === undefined) {
+    return;
+  }
+  for (const [key, value] of Object.entries(record)) {
+    if (key === 'SelectStmt') {
+      checkSelectStmt(value);
+      walkSelectStmt(value, ctx);
+    } else if (key === 'ExplainStmt') {
+      checkExplainStmt(value);
+      walk(value, ctx);
+    } else if (key === 'RangeVar') {
+      checkRangeVar(value, ctx);
+      walk(value, ctx);
+    } else if (key === 'FuncCall') {
+      checkFuncCall(value, ctx);
+      walk(value, ctx);
+    } else if (key === 'ColumnRef') {
+      checkColumnRef(value, ctx);
+      walk(value, ctx);
+    } else if (key.endsWith('Stmt')) {
+      // Every other *Stmt node in the grammar is a write, DDL, or utility
+      // statement (writable CTEs, DML subqueries, ...). Fail closed.
+      throw new FirewallDenial(
+        'statement_not_allowed',
+        `'${key}' appears inside the statement; only SELECT (or EXPLAIN of a SELECT) is accepted`,
+      );
+    } else {
+      walk(value, ctx);
+    }
+  }
+}
+
+/** Enters a SELECT's subtree with its CTE names visible (scope stack). */
+function walkSelectStmt(value: unknown, ctx: WalkContext): void {
+  const stmt = asRecord(value);
+  const cteNames = stmt === undefined ? [] : collectCteNames(stmt.withClause);
+  if (cteNames.length > 0) {
+    ctx.cteScopes.push(new Set(cteNames));
+  }
+  try {
+    walk(value, ctx);
+  } finally {
+    if (cteNames.length > 0) {
+      ctx.cteScopes.pop();
+    }
+  }
+}
+
+function collectCteNames(withClause: unknown): string[] {
+  const ctes = asRecord(withClause)?.ctes;
+  if (!Array.isArray(ctes)) {
+    return [];
+  }
+  const names: string[] = [];
+  for (const cte of ctes) {
+    const ctename = asRecord(asRecord(cte)?.CommonTableExpr)?.ctename;
+    if (typeof ctename === 'string') {
+      names.push(ctename);
+    }
+  }
+  return names;
+}
+
+function inCteScope(name: string, ctx: WalkContext): boolean {
+  return ctx.cteScopes.some((scope) => scope.has(name));
+}
+
+function checkSelectStmt(value: unknown): void {
+  const stmt = asRecord(value);
+  if (stmt === undefined) {
+    return;
+  }
+  if (stmt.intoClause !== undefined && stmt.intoClause !== null) {
+    throw new FirewallDenial(
+      'select_into',
+      'SELECT ... INTO creates a table; only plain SELECT is allowed',
+    );
+  }
+  const locking = stmt.lockingClause;
+  if (Array.isArray(locking) && locking.length > 0) {
+    throw new FirewallDenial(
+      'locking_clause',
+      'locking reads (FOR UPDATE / FOR SHARE / ...) are not allowed',
+    );
+  }
+}
+
+function checkExplainStmt(value: unknown): void {
+  const explain = asRecord(value);
+  if (explain === undefined) {
+    return;
+  }
+  const options = explain.options;
+  if (Array.isArray(options)) {
+    for (const option of options) {
+      const defElem = asRecord(asRecord(option)?.DefElem);
+      const defname = defElem?.defname;
+      if (typeof defname === 'string' && defname.toLowerCase() === 'analyze') {
+        throw new FirewallDenial(
+          'explain_analyze',
+          'EXPLAIN ANALYZE executes the statement; only plain EXPLAIN is allowed',
+        );
+      }
+    }
+  }
+  const queryType = typedNode(explain.query)?.type;
+  if (queryType === undefined) {
+    throw new FirewallDenial('malformed_ast', 'EXPLAIN without an identifiable query');
+  }
+  if (queryType !== 'SelectStmt') {
+    throw new FirewallDenial(
+      'explain_query_not_select',
+      `EXPLAIN wraps '${queryType}'; only EXPLAIN of a SELECT is allowed`,
+    );
+  }
+}
+
+function checkRangeVar(value: unknown, ctx: WalkContext): void {
+  const rangeVar = asRecord(value);
+  const relname = rangeVar?.relname;
+  if (rangeVar === undefined || typeof relname !== 'string') {
+    return;
+  }
+  const schemaname = typeof rangeVar.schemaname === 'string' ? rangeVar.schemaname : undefined;
+  // An in-scope CTE name is not a table reference. Unqualified names resolve
+  // through search_path (see DEFAULT_SCHEMA).
+  if (schemaname === undefined && inCteScope(relname, ctx)) {
+    return;
+  }
+  const schema = schemaname ?? DEFAULT_SCHEMA;
+  if (!ctx.policy.schemas.allowed.includes(schema)) {
+    throw new FirewallDenial(
+      'schema_not_allowed',
+      `schema '${schema}' is not allowed (policy allows: ${ctx.policy.schemas.allowed.join(', ')})`,
+    );
+  }
+  const denied = ctx.policy.tables.denied;
+  if (denied.includes(relname) || denied.includes(`${schema}.${relname}`)) {
+    throw new FirewallDenial('table_denied', `table '${schema}.${relname}' is denied by policy`);
+  }
+  ctx.tables.add(`${schema}.${relname}`);
+}
+
+function checkFuncCall(value: unknown, ctx: WalkContext): void {
+  const funcCall = asRecord(value);
+  const funcname = funcCall?.funcname;
+  if (funcCall === undefined || !Array.isArray(funcname)) {
+    return;
+  }
+  const parts: string[] = [];
+  for (const part of funcname) {
+    const sval = asRecord(asRecord(part)?.String)?.sval;
+    if (typeof sval !== 'string') {
+      throw new FirewallDenial('malformed_ast', 'function name part is not a string');
+    }
+    // Lowercased per PLAN Phase 2a: quoted-mixed-case names can never match
+    // a real function, so folding is the safe direction.
+    parts.push(sval.toLowerCase());
+  }
+  const firstName = parts[0];
+  if (firstName === undefined || parts.length > 2) {
+    throw new FirewallDenial(
+      'malformed_ast',
+      `function reference has ${parts.length} name parts; expected 1 or 2`,
+    );
+  }
+  const name = parts.at(-1) ?? firstName;
+  const schema = parts.length === 2 ? firstName : undefined;
+
+  // Structural deny: every pg_* function (pg_sleep, pg_read_file, ...).
+  if (name.startsWith('pg_')) {
+    throw new FirewallDenial(
+      'function_denied',
+      `function '${name}' is pg_catalog-reserved (structural pg_* deny)`,
+    );
+  }
+  if (ctx.policy.functions.denied.includes(name)) {
+    throw new FirewallDenial('function_denied', `function '${name}' is denied by policy`);
+  }
+  if (schema !== undefined && !ctx.policy.schemas.allowed.includes(schema)) {
+    throw new FirewallDenial(
+      'schema_not_allowed',
+      `function schema '${schema}' is not allowed (policy allows: ${ctx.policy.schemas.allowed.join(', ')})`,
+    );
+  }
+}
+
+function checkColumnRef(value: unknown, ctx: WalkContext): void {
+  const columnRef = asRecord(value);
+  const fields = columnRef?.fields;
+  if (!Array.isArray(fields) || fields.length < 3) {
+    // 1–2 part references (column, table.column, alias.column) resolve
+    // through the FROM clause, which checkRangeVar already polices.
+    return;
+  }
+  const schemaPart = asRecord(asRecord(fields[0])?.String)?.sval;
+  if (typeof schemaPart !== 'string') {
+    return;
+  }
+  const schema = schemaPart.toLowerCase();
+  if (!ctx.policy.schemas.allowed.includes(schema)) {
+    throw new FirewallDenial(
+      'schema_not_allowed',
+      `column reference targets schema '${schema}', which is not allowed`,
+    );
+  }
+}
+
+function extractLimit(root: TypedNode, policy: Policy): number {
+  const { default_row_limit, max_row_limit } = policy.limits;
+  let selectData = asRecord(root.value);
+  if (root.type === 'ExplainStmt') {
+    const queryNode = typedNode(selectData?.query);
+    if (queryNode?.type !== 'SelectStmt') {
+      // checkExplainStmt rejects non-SELECT queries during the walk; this
+      // branch is defensive only.
+      return Math.min(default_row_limit, max_row_limit);
+    }
+    selectData = asRecord(queryNode.value);
+  }
+  const limitCount = selectData?.limitCount;
+  if (limitCount === undefined || limitCount === null) {
+    return Math.min(default_row_limit, max_row_limit);
+  }
+  const constant = constantInteger(limitCount);
+  if (constant === undefined) {
+    // LIMIT ALL (null constant) or a parameterized LIMIT: no static bound,
+    // so the hard cap governs.
+    return max_row_limit;
+  }
+  if (constant < 0) {
+    throw new FirewallDenial('invalid_limit', `LIMIT ${constant} is negative`);
+  }
+  return Math.min(constant, max_row_limit);
+}
+
+function constantInteger(node: unknown): number | undefined {
+  const aConst = asRecord(asRecord(node)?.A_Const);
+  if (aConst === undefined || aConst.isnull === true) {
+    return undefined;
+  }
+  const value = asRecord(aConst.ival)?.ival;
+  return typeof value === 'number' && Number.isInteger(value) ? value : undefined;
+}
