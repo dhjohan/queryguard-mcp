@@ -7,17 +7,17 @@ design: `ARCHITECTURE.md` · state: `HANDOFF.md`.
 
 ## Status board
 
-| Step     | Scope                                                            | State                   |
-| :------- | :--------------------------------------------------------------- | :---------------------- |
-| Phase −1 | Repo hardening: secret scanning, CI gates, governance, ruleset   | ✅ merged (PR #1)       |
-| Step 1   | Bootstrap: toolchain, lockfile, CI build/audit gates, smoke test | ✅ merged (PR #2)       |
-| Phase 1  | Sandboxed DB + catalog introspection                             | ✅ merged (#6, #7, #10) |
-| Phase 2  | SQL AST firewall                                                 | ⏳                      |
-| Phase 3  | Cost budgets + PII redactor                                      | ⏳                      |
-| Phase 4  | Stateless MCP server (tools/resources)                           | ⏳                      |
-| Phase 5  | Human-in-the-loop `input_required` (MRTR)                        | ⏳                      |
-| Phase 6  | Auth, rate limiting, audit, metrics                              | ⏳                      |
-| Phase 7  | Adversarial suite + multi-replica demo + README polish           | ⏳                      |
+| Step     | Scope                                                            | State                                     |
+| :------- | :--------------------------------------------------------------- | :---------------------------------------- |
+| Phase −1 | Repo hardening: secret scanning, CI gates, governance, ruleset   | ✅ merged (PR #1)                         |
+| Step 1   | Bootstrap: toolchain, lockfile, CI build/audit gates, smoke test | ✅ merged (PR #2)                         |
+| Phase 1  | Sandboxed DB + catalog introspection                             | ✅ merged (#6, #7, #10)                   |
+| Phase 2  | SQL AST firewall                                                 | ⏳ 2a ✅ (#11) · 2b ✅ (#12) · 2c pending |
+| Phase 3  | Cost budgets + PII redactor                                      | ⏳                                        |
+| Phase 4  | Stateless MCP server (tools/resources)                           | ⏳                                        |
+| Phase 5  | Human-in-the-loop `input_required` (MRTR)                        | ⏳                                        |
+| Phase 6  | Auth, rate limiting, audit, metrics                              | ⏳                                        |
+| Phase 7  | Adversarial suite + multi-replica demo + README polish           | ⏳                                        |
 
 ## Phase 1 — Sandboxed DB + catalog (three PRs)
 
@@ -44,6 +44,8 @@ design: `ARCHITECTURE.md` · state: `HANDOFF.md`.
    not prose.
 
 ## Phase 2 — SQL AST firewall (three PRs)
+
+**Status:** 2a ✅ merged (PR #11) · 2b ✅ merged (PR #12) · 2c pending.
 
 1. **Core validation** (`src/policy/astFirewall.ts`): single-statement rule; top-level
    `SelectStmt` only (or `ExplainStmt` wrapping one for `explain_query`; never `EXPLAIN ANALYZE`);

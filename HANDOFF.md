@@ -5,7 +5,7 @@ Rules live in [`AGENTS.md`](AGENTS.md) · design in [`ARCHITECTURE.md`](ARCHITEC
 roadmap in [`PLAN.md`](PLAN.md) · vulnerability reporting in [`SECURITY.md`](SECURITY.md).
 Update this file whenever project state changes materially; it is a log, not a rulebook.
 
-_Last updated: 2026-12-28 — Phase 1 complete (1a PR #6, 1b PR #7, 1c PR #10). The `Integration tests (Postgres)` required check is now produced by `ci.yml` (PR #9), which unblocked #7. Next: Phase 2 (AST firewall)._
+_Last updated: 2026-12-28 — Phase 2a + 2b merged (PR #11, PR #12). The firewall now enforces single-statement SELECT shape, schema/table/function rules, PII predicate/expression oracles, and CTE/subquery lineage. Next: Phase 2c (adversarial unit suite, 40+ cases)._
 
 ## 1. Current state
 
@@ -16,7 +16,8 @@ _Last updated: 2026-12-28 — Phase 1 complete (1a PR #6, 1b PR #7, 1c PR #10). 
 | Step 1 (bootstrap)               | merged — PR #2: toolchain + lockfile, CI build/audit gates, smoke test                                                                                                                                                                                     |
 | Docs (HANDOFF/ARCHITECTURE/PLAN) | merged — PR #4 (replaced closed #3)                                                                                                                                                                                                                        |
 | Phase 1 (sandboxed DB + catalog) | ✅ complete — 1a DB sandbox (PR #6); 1b catalog introspection (PR #7); 1c policy schema + loader (PR #10)                                                                                                                                                  |
-| Open pull requests               | **#10** — Phase 1c policy schema + loader (`db/policy.yaml`, `src/policy/schema.ts` + tests); carries this docs sync. #7 merged; #8 closed as superseded (content folded into #7).                                                                         |
+| Phase 2 (SQL AST firewall)       | ⏳ — 2a core validation ✅ (PR #11); 2b PII oracle + CTE lineage ✅ (PR #12); 2c adversarial suite pending                                                                                                                                                 |
+| Open pull requests               | none — Phase 2b (PR #12) merged; Phase 2c branch not yet opened                                                                                                                                                                                            |
 | Required CI contexts on `main`   | `Secret scan (gitleaks)`, `Repo hygiene`, `Build verify`, `Dependency audit`, and `Integration tests (Postgres)` — all five now produced by `ci.yml`; the last since PR #9 (compose sandbox + `npm run test:integration` on every PR), which unblocked #7. |
 | Local env                        | Windows + PowerShell, Node 22.17; `gitleaks` is not on PATH; a release binary is downloaded into the approved temp dir when needed (CI is the authoritative gate)                                                                                          |
 | GitHub admin settings            | private vuln reporting ON; Dependabot alerts + security updates ON; secret scanning + push protection ON; wiki OFF; non-provider patterns + validity checks still OFF (optional hardening)                                                                 |
@@ -42,6 +43,7 @@ _Last updated: 2026-12-28 — Phase 1 complete (1a PR #6, 1b PR #7, 1c PR #10). 
 - **2026-12-28** — PR #7 merged after `gh pr update-branch` (merge of main; zero file overlap with PR #9). The catalog integration suite ran in CI for the first time under the new job.
 - **2026-12-28** — Phase 1c (PR #10) shape decisions: `db/policy.yaml` is the single source of truth, validated by strict Zod schemas (unknown keys rejected — typos in a security file must fail loudly, not silently weaken); PII strategy enum closed to `mask_email | mask_phone | initials | redact_full | hard_deny` (resolves PLAN vs PR #7 test-name drift; Phase 3 redactor implements exactly this set); every PII rule must set `allow_filter: false` (predicate-oracle defense, ARCHITECTURE §6 — a filterable column simply gets no rule); verdict matrix is an ordered first-match-wins rule list ending in a catch-all ALLOW, evaluated fail-closed (DENY); budgets sized against the seed (`block_seq_scan_over_rows: 100000` < orders 250k, so full scans of the biggest table deny while indexed access and smaller-table scans pass).
 - **2026-12-28** — Review policy: solo maintainer merges own PRs; the ruleset intentionally requires 0 approving reviews. AGENTS.md "never merge your own PR" stands for contributors; this is the documented exception.
+- **2026-12-28** — Phase 2b decisions: (1) bare PII projection is **allowed** — PostgreSQL resolves it to the base-table OID even through CTEs/subquery/star/alias/rename/MATERIALIZED (verified empirically), so the redactor can mask it; only expressions (`tableID = 0`) and whole-row references are rejected at the AST. (2) `COERCE_SQL_SYNTAX` calls (e.g. `substring(... from ... for ...)`) carry a grammar-synthesized `pg_catalog` prefix — not a schema reference — so they are not schema-checked; explicit `pg_catalog.<fn>` calls still deny at the schema rule. (3) Rejected PII rules are surfaced through the same verdict surface (`pii_predicate_oracle` / `pii_projection_expression`) as 2a rules. (4) View lineage is deferred — the firewall has no catalog; the sandbox defines no views (ADR 003).
 
 ## 3. Gotchas learned the hard way
 
@@ -66,15 +68,11 @@ clear error if `:5432` is unreachable. Raw output goes in the PR.
 
 ## 5. Next steps, in order
 
-1. **Phase 2** AST firewall (three PRs; `PLAN.md`):
-   a. Core validation — `src/policy/astFirewall.ts` (the only `@libpg-query/parser`
-   importer): single-statement rule, top-level `SelectStmt` only (or `ExplainStmt`
-   wrapping one; never `EXPLAIN ANALYZE`), reject `intoClause`/`lockingClause`/DML
-   nodes anywhere, recursive walk rejecting denied schemas/tables/functions.
-   b. PII oracle + limits: `allow_filter: false` columns banned outside projections
-   (closes the `tableID = 0` expression channel), CTE column lineage, LIMIT via the
-   `pg` cursor row cap — never SQL wrapping.
-   c. Adversarial unit suite (40+ cases) plus legitimate complex analytics that pass.
+1. **Phase 2** AST firewall (three PRs; `PLAN.md`) — 2a ✅ (PR #11), 2b ✅ (PR #12):
+   a. Core validation — ✅ done (PR #11).
+   b. PII oracle + limits — ✅ done (PR #12): bare PII projections allowed (OID-maskable);
+   predicate/expression oracles rejected; CTE/subquery lineage via target-list analysis.
+   c. Adversarial unit suite (40+ cases) plus legitimate complex analytics that pass — pending.
 2. **Phase 3** cost budgets + redactor: `src/guard/explain.ts` (recursive `Plan`
    traversal, verdict via the Phase 1c `evaluateBudgetVerdict` matrix) and
    `src/guard/redactor.ts` (`result.fields` OID lookup → the Phase 1c strategy enum).
