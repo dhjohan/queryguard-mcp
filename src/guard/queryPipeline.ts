@@ -36,6 +36,23 @@ export interface ExplainSummary {
   nodeCount: number;
 }
 
+/**
+ * Verified MRTR approval grant echoed by the client (plain data — the guard
+ * layer never imports SDK types). Produced by the MCP layer from a state the
+ * `ServerOptions.requestState.verify` hook already HMAC-verified.
+ */
+export interface ApprovalGrant {
+  /** SHA-256 of the exact SQL the approval was minted for. */
+  sqlSha256: string;
+  /** Enforced row limit the approval was minted with. */
+  limit: number;
+}
+
+export interface ExecutePipelineOptions {
+  /** Present only when the client echoed a verified, HMAC-valid state. */
+  approved?: ApprovalGrant;
+}
+
 export type ExplainPipelineOutcome =
   | {
       status: 'ok';
@@ -87,8 +104,14 @@ export type ExecutePipelineOutcome =
   | {
       status: 'needs_confirmation';
       sqlFingerprint: string;
+      enforcedLimit: number;
       explainSummary: ExplainSummary;
       suggestion: string;
+    }
+  | {
+      status: 'approval_invalid';
+      sqlFingerprint: string;
+      reason: string;
     }
   | {
       status: 'error';
@@ -211,14 +234,17 @@ export async function runExplainPipeline(
  * Full `execute_query` pipeline:
  *   AST firewall -> EXPLAIN cost preflight -> read-only cursor fetch -> OID redactor.
  *
- * Phase 4 posture: `NEEDS_CONFIRMATION` returns a structured refusal guiding
- * the caller to narrow the query or call `explain_query`. Phase 5 wires MRTR
- * `input_required` + signed `requestState`.
+ * A `NEEDS_CONFIRMATION` verdict is consumed by a verified MRTR approval grant
+ * (`PLAN.md` Phase 5): when `options.approved` matches this exact SQL
+ * fingerprint and enforced row limit, execution proceeds; otherwise the
+ * outcome is the structured refusal (or `approval_invalid` when a presented
+ * grant does not match). An approval never overrides a hard DENY.
  */
 export async function runExecutePipeline(
   sql: string,
   deps: PipelineDeps,
   params?: readonly QueryScalarParam[],
+  options?: ExecutePipelineOptions,
 ): Promise<ExecutePipelineOutcome> {
   const explainOutcome = await runExplainPipeline(sql, deps, params);
   if (explainOutcome.status === 'ast_denied') {
@@ -250,17 +276,38 @@ export async function runExecutePipeline(
   }
 
   if (explain.verdict === 'NEEDS_CONFIRMATION') {
-    logger.info(
-      { sqlFingerprint, metrics: explain.metrics, outcome: 'needs_confirmation' },
-      'execute_query requires confirmation (Phase 5 MRTR not yet enabled)',
-    );
-    return {
-      status: 'needs_confirmation',
-      sqlFingerprint,
-      explainSummary: explain,
-      suggestion:
-        'Query exceeds soft cost budgets and requires confirmation (not yet enabled in this version). Narrow the query with indexed filters or inspect the plan with explain_query.',
-    };
+    const approved = options?.approved;
+    if (approved !== undefined) {
+      if (approved.sqlSha256 !== sqlFingerprint || approved.limit !== enforcedLimit) {
+        logger.warn(
+          { sqlFingerprint, outcome: 'approval_invalid' },
+          'execute_query approval grant does not match this request',
+        );
+        return {
+          status: 'approval_invalid',
+          sqlFingerprint,
+          reason: 'approval grant does not match this query or row limit',
+        };
+      }
+      logger.info(
+        { sqlFingerprint, limit: enforcedLimit, outcome: 'mrtr_approved' },
+        'execute_query approved via verified requestState',
+      );
+      // The approval replaces the refusal — fall through to execution.
+    } else {
+      logger.info(
+        { sqlFingerprint, metrics: explain.metrics, outcome: 'needs_confirmation' },
+        'execute_query requires confirmation (no verified approval presented)',
+      );
+      return {
+        status: 'needs_confirmation',
+        sqlFingerprint,
+        enforcedLimit,
+        explainSummary: explain,
+        suggestion:
+          'Query exceeds soft cost budgets and requires confirmation. Narrow the query with indexed filters, inspect the plan with explain_query, or retry with an approved requestState.',
+      };
+    }
   }
 
   try {

@@ -4,6 +4,7 @@ import { z } from 'zod';
 import type { Catalog, CatalogTable } from '../db/catalog.js';
 import { runExecutePipeline, runExplainPipeline } from '../guard/queryPipeline.js';
 import { findPiiRule, type Policy } from '../policy/schema.js';
+import { type MrtrRequestState, mrtrServerOptions } from './requestState.js';
 
 /**
  * Stateless MCP server factory (`PLAN.md` Phase 4).
@@ -17,6 +18,8 @@ export interface QueryguardServerDeps {
   pool: Pool;
   policy: Policy;
   catalog: Catalog;
+  /** MRTR request-state codec (`PLAN.md` Phase 5); absent = MRTR disabled. */
+  mrtr?: MrtrRequestState;
 }
 
 const SERVER_NAME = 'queryguard-mcp';
@@ -381,6 +384,9 @@ export function createQueryguardServer(deps?: QueryguardServerDeps): McpServer {
         'resources/list': cacheHintPublic,
         'resources/read': cacheHintPublic,
       },
+      // Inert when `mrtr` is absent ({}); wires the HMAC verify seam and
+      // disables the 2025-era legacy shim otherwise (`PLAN.md` Phase 5).
+      ...mrtrServerOptions(deps?.mrtr),
     },
   );
   if (deps !== undefined) {

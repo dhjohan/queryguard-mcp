@@ -3,6 +3,7 @@ import type { Pool, PoolClient } from 'pg';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Catalog, CatalogColumn } from '../../src/db/catalog.js';
 import { executeReadOnlyQuery, QueryExecutionError } from '../../src/db/executor.js';
+import { computeSqlFingerprint } from '../../src/guard/explain.js';
 import {
   type PipelineDeps,
   runExecutePipeline,
@@ -306,6 +307,65 @@ describe('Phase 4a — query pipeline unit suite', () => {
       const stub = stubPool({ explainRows: softZoneRows });
       const outcome = await runExecutePipeline('SELECT * FROM orders', depsFor(stub));
       expect(outcome.status).toBe('needs_confirmation');
+      if (outcome.status !== 'needs_confirmation') {
+        throw new Error('narrowing guard');
+      }
+      expect(outcome.enforcedLimit).toBe(500);
+      const texts = queryTexts(stub);
+      expect(texts.some((text) => text.startsWith('DECLARE'))).toBe(false);
+      expect(texts.some((text) => text.startsWith('FETCH'))).toBe(false);
+    });
+  });
+
+  describe('runExecutePipeline MRTR approval gating (Phase 5a)', () => {
+    const SQL = 'SELECT * FROM orders';
+
+    it('executes a grant matching this SQL fingerprint and row limit', async () => {
+      const stub = stubPool({ explainRows: softZoneRows });
+      const outcome = await runExecutePipeline(SQL, depsFor(stub, usersColumns()), undefined, {
+        approved: { sqlSha256: computeSqlFingerprint(SQL), limit: 500 },
+      });
+      expect(outcome.status).toBe('complete');
+      const texts = queryTexts(stub);
+      expect(texts).toContain(`DECLARE qg_cursor NO SCROLL CURSOR FOR ${SQL}`);
+      expect(texts.some((text) => text.startsWith('FETCH'))).toBe(true);
+    });
+
+    it('rejects a grant minted for different SQL (approval_invalid, no cursor)', async () => {
+      const stub = stubPool({ explainRows: softZoneRows });
+      vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+      const outcome = await runExecutePipeline(SQL, depsFor(stub), undefined, {
+        approved: { sqlSha256: computeSqlFingerprint('SELECT 1'), limit: 500 },
+      });
+      expect(outcome.status).toBe('approval_invalid');
+      if (outcome.status !== 'approval_invalid') {
+        throw new Error('narrowing guard');
+      }
+      expect(outcome.sqlFingerprint).toBe(computeSqlFingerprint(SQL));
+      expect(outcome.reason).toContain('does not match');
+      const texts = queryTexts(stub);
+      expect(texts.some((text) => text.startsWith('DECLARE'))).toBe(false);
+      expect(texts.some((text) => text.startsWith('FETCH'))).toBe(false);
+    });
+
+    it('rejects a grant minted for a different row limit (approval_invalid, no cursor)', async () => {
+      const stub = stubPool({ explainRows: softZoneRows });
+      vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+      const outcome = await runExecutePipeline(SQL, depsFor(stub), undefined, {
+        approved: { sqlSha256: computeSqlFingerprint(SQL), limit: 499 },
+      });
+      expect(outcome.status).toBe('approval_invalid');
+      const texts = queryTexts(stub);
+      expect(texts.some((text) => text.startsWith('DECLARE'))).toBe(false);
+      expect(texts.some((text) => text.startsWith('FETCH'))).toBe(false);
+    });
+
+    it('never lets an approval override a hard DENY', async () => {
+      const stub = stubPool({ explainRows: seqScanBlockRows });
+      const outcome = await runExecutePipeline(SQL, depsFor(stub), undefined, {
+        approved: { sqlSha256: computeSqlFingerprint(SQL), limit: 500 },
+      });
+      expect(outcome.status).toBe('budget_denied');
       const texts = queryTexts(stub);
       expect(texts.some((text) => text.startsWith('DECLARE'))).toBe(false);
       expect(texts.some((text) => text.startsWith('FETCH'))).toBe(false);
