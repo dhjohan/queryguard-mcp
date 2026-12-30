@@ -130,6 +130,14 @@ describe('EXPLAIN handling', () => {
     await allow('EXPLAIN SELECT id FROM users');
     await allow('EXPLAIN (FORMAT JSON) SELECT id FROM users');
   });
+
+  it('denies top-level EXPLAIN when allowExplain is false', async () => {
+    const verdict = await validateQuery('EXPLAIN SELECT id FROM users', policy, {
+      allowExplain: false,
+    });
+    expect(verdict.verdict).toBe('deny');
+    expect(verdict.rule).toBe('statement_not_allowed');
+  });
 });
 
 describe('schema and table references', () => {
