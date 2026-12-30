@@ -81,6 +81,8 @@ export interface PreflightDeps {
    * is structurally compatible, so callers may pass one.
    */
   catalog?: CatalogTableLookup;
+  /** Optional bind parameters ($1, $2, ...) for parameterized SELECTs. */
+  params?: readonly unknown[];
 }
 
 /** Result of the preflight: metrics, verdict, and supporting facts. */
@@ -398,7 +400,15 @@ export async function runExplainPreflight(
     client = await deps.pool.connect();
     await client.query('BEGIN READ ONLY');
     await client.query(`SET LOCAL statement_timeout = ${deps.policy.limits.statement_timeout_ms}`);
-    const result = await client.query(`EXPLAIN (FORMAT JSON) ${sql}`);
+    // Defensive normalization only: trailing `;`/whitespace never changes
+    // semantics, and nothing is appended after cleanSql, so even a trailing
+    // `--` line comment is safe (verified for both query protocols).
+    const cleanSql = sql.replace(/[\s;]+$/, '');
+    const explainSql = `EXPLAIN (FORMAT JSON) ${cleanSql}`;
+    const result =
+      deps.params !== undefined && deps.params.length > 0
+        ? await client.query({ text: explainSql, values: [...deps.params] })
+        : await client.query(explainSql);
     const nodes = parseExplainPlan(result.rows);
     const root = nodes[0];
     if (root === undefined) {

@@ -89,13 +89,22 @@ class FirewallDenial extends Error {
   }
 }
 
+export interface ValidateQueryOptions {
+  /** Allow a top-level `ExplainStmt` wrapping a SELECT. Defaults to `true`. */
+  allowExplain?: boolean;
+}
+
 /**
  * Parses `sql` and validates it against `policy`. Hostile input never
  * throws: parse errors, stacked statements, and every rule violation come
  * back as `deny` verdicts. Unexpected internal errors are re-thrown — a bug
  * must surface, not silently allow or deny.
  */
-export async function validateQuery(sql: string, policy: Policy): Promise<QueryVerdict> {
+export async function validateQuery(
+  sql: string,
+  policy: Policy,
+  options: ValidateQueryOptions = {},
+): Promise<QueryVerdict> {
   const ctx: WalkContext = { policy, tables: new Set(), cteScopes: [] };
 
   let parsed: ParseResult;
@@ -129,6 +138,12 @@ export async function validateQuery(sql: string, policy: Policy): Promise<QueryV
     return denyVerdict(
       'statement_not_allowed',
       `'${root.type}' is not allowed; only SELECT (or EXPLAIN of a SELECT) is accepted`,
+    );
+  }
+  if (root.type === 'ExplainStmt' && options.allowExplain === false) {
+    return denyVerdict(
+      'statement_not_allowed',
+      'EXPLAIN statements are not accepted here; pass the SELECT query itself',
     );
   }
 
