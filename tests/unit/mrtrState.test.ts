@@ -59,7 +59,10 @@ describe('Phase 5a — MRTR request-state codec wiring', () => {
 
     it('rejects an expired state with the fixed reason expired', async () => {
       const state = await codec(1).mint(PAYLOAD, ctx('tools/call'));
-      await new Promise((resolve) => setTimeout(resolve, 1200));
+      // The codec stores exp = floor(now)+ttl and rejects only when
+      // floor(now) > exp, so a TTL-1 state can take just under 2s to expire
+      // (mint at T.001 -> expired from T+2). 2100ms is deterministic.
+      await new Promise((resolve) => setTimeout(resolve, 2100));
       await expect(codec(1).verify(state, ctx('tools/call'))).rejects.toThrow(/^expired$/);
     });
 
