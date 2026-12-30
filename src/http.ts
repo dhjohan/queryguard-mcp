@@ -5,8 +5,8 @@ import {
   type NodeIncomingMessageLike,
   toNodeHandler,
 } from '@modelcontextprotocol/node';
-import { createMcpHandler } from '@modelcontextprotocol/server';
-import { createQueryguardServer } from './mcp/serverFactory.js';
+import { createMcpHandler, type McpServerFactory } from '@modelcontextprotocol/server';
+import { createQueryguardServer, type QueryguardServerDeps } from './mcp/serverFactory.js';
 import { logger } from './observability/logger.js';
 
 export interface HttpApp {
@@ -18,6 +18,14 @@ export interface HttpApp {
 export interface HttpAppOptions {
   /** Resolves true when Postgres is reachable; omitted means "not ready". */
   readinessCheck?: () => Promise<boolean>;
+  /** Dependencies for DB-backed MCP tools and resources. */
+  serverDeps?: QueryguardServerDeps;
+  /**
+   * Overrides the default per-request factory. Exists so tests can inject a
+   * custom server surface (e.g. a dummy tool) without a database. When set,
+   * `serverDeps` is ignored by this option's consumer.
+   */
+  mcpServerFactory?: McpServerFactory;
 }
 
 /**
@@ -48,8 +56,10 @@ function toAdapterRequest(req: IncomingMessage): NodeIncomingMessageLike {
  * front of the MCP route; `/healthz` and `/readyz` stay open for probes.
  */
 export function createHttpApp(options: HttpAppOptions = {}): HttpApp {
-  const { readinessCheck } = options;
-  const handler = createMcpHandler(createQueryguardServer, { legacy: 'reject' });
+  const { readinessCheck, serverDeps, mcpServerFactory } = options;
+  const handler = createMcpHandler(mcpServerFactory ?? (() => createQueryguardServer(serverDeps)), {
+    legacy: 'reject',
+  });
   const nodeHandler = toNodeHandler(handler);
   const validateHost = localhostHostValidation();
   const validateOrigin = localhostOriginValidation();

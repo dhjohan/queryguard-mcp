@@ -1,16 +1,33 @@
+import { fileURLToPath } from 'node:url';
+import { createCatalog } from './db/catalog.js';
 import { checkPoolHealth, createDbPool } from './db/pool.js';
 import { createHttpApp } from './http.js';
 import { logger } from './observability/logger.js';
+import { createPiiRuleResolver, loadPolicy } from './policy/schema.js';
 
 const port = Number(process.env.PORT ?? 3000);
+const policyPath =
+  process.env.POLICY_PATH ?? fileURLToPath(new URL('../db/policy.yaml', import.meta.url));
+const policy = loadPolicy(policyPath);
 const databaseUrl = process.env.DATABASE_URL;
 const pool = databaseUrl ? createDbPool(databaseUrl) : undefined;
 
 if (!pool) {
-  logger.warn('DATABASE_URL is not set; /readyz will report not_ready');
+  logger.warn('DATABASE_URL is not set; /readyz will report not_ready and DB tools are disabled');
 }
 
-const app = createHttpApp(pool ? { readinessCheck: () => checkPoolHealth(pool) } : {});
+const catalog = pool
+  ? createCatalog(pool, { resolvePiiRule: createPiiRuleResolver(policy) })
+  : undefined;
+
+const app = createHttpApp(
+  pool && catalog
+    ? {
+        readinessCheck: () => checkPoolHealth(pool),
+        serverDeps: { pool, policy, catalog },
+      }
+    : {},
+);
 
 app.server.listen(port, () => {
   logger.info({ port }, 'queryguard-mcp listening');
@@ -32,6 +49,8 @@ const shutdown = (signal: 'SIGINT' | 'SIGTERM'): void => {
       }
     })();
   });
+  // Drop idle keep-alive connections so close() completes promptly.
+  app.server.closeIdleConnections();
 };
 
 process.on('SIGINT', () => shutdown('SIGINT'));

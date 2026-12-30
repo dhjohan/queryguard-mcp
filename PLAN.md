@@ -14,7 +14,7 @@ design: `ARCHITECTURE.md` · state: `HANDOFF.md`.
 | Phase 1  | Sandboxed DB + catalog introspection                             | ✅ merged (#6, #7, #10)           |
 | Phase 2  | SQL AST firewall                                                 | ✅ merged (#11, #12, #14)         |
 | Phase 3  | Cost budgets + PII redactor                                      | ✅ 3a (#16) · 3b (#17) · 3c (#24) |
-| Phase 4  | Stateless MCP server (tools/resources)                           | ⏳                                |
+| Phase 4  | Stateless MCP server (tools/resources)                           | ✅ merged (#27, #28)              |
 | Phase 5  | Human-in-the-loop `input_required` (MRTR)                        | ⏳                                |
 | Phase 6  | Auth, rate limiting, audit, metrics                              | ⏳                                |
 | Phase 7  | Adversarial suite + multi-replica demo + README polish           | ⏳                                |
@@ -85,15 +85,18 @@ review remediation: EXPLAIN preflight #22, redactor #23.
 
 ## Phase 4 — Stateless MCP server
 
-1. `src/mcp/serverFactory.ts` + `createMcpHandler(factory, { legacy: 'reject' })` wired in
+**Status:** ✅ complete — 4a cursor executor + query pipeline (PR #27); 4b MCP surface + wiring
+(PR #28).
+
+1. `src/mcp/serverFactory.ts` ✅ (PR #28) + `createMcpHandler(factory, { legacy: 'reject' })` wired in
    `src/http.ts` (done in Step 1; extended here). `server/discover` with
    `supportedVersions`, capabilities, instructions, `ttlMs`, `cacheScope`.
-2. Cacheable resources: `schema://catalog`, `schema://tables/{name}`, `policy://summary`.
-3. Tools (keep to three): `inspect_table`, `explain_query`, `execute_query` (full pipeline;
-   `resultType: "complete"` payload with columns/rows/rowCount/truncated/maskedColumns/
-   explainSummary/executionMs).
-4. HTTP integration tests: header spoofing (`-32020`), missing client capability (`-32021`),
-   unsupported version (`-32022`), cache headers.
+2. Cacheable resources ✅ (PR #28): `schema://catalog`, `schema://tables/{name}`, `policy://summary`.
+3. Tools (keep to three) ✅ (PR #28): `inspect_table`, `explain_query`, `execute_query` (full pipeline
+   via `src/guard/queryPipeline.ts`, PR #27; `resultType: "complete"` payload with
+   columns/rows/rowCount/truncated/maskedColumns/explainSummary/executionMs).
+4. HTTP integration tests ✅ (PR #28): header spoofing (`-32020`), missing client capability
+   (`-32021`), unsupported version (`-32022`), cache headers.
 
 ## Phase 5 — MRTR `input_required`
 
