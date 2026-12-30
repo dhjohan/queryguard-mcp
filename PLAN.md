@@ -15,7 +15,7 @@ design: `ARCHITECTURE.md` · state: `HANDOFF.md`.
 | Phase 2  | SQL AST firewall                                                 | ✅ merged (#11, #12, #14)         |
 | Phase 3  | Cost budgets + PII redactor                                      | ✅ 3a (#16) · 3b (#17) · 3c (#24) |
 | Phase 4  | Stateless MCP server (tools/resources)                           | ✅ merged (#27, #28)              |
-| Phase 5  | Human-in-the-loop `input_required` (MRTR)                        | ⏳                                |
+| Phase 5  | Human-in-the-loop `input_required` (MRTR)                        | ✅ merged (#29, #30)              |
 | Phase 6  | Auth, rate limiting, audit, metrics                              | ⏳                                |
 | Phase 7  | Adversarial suite + multi-replica demo + README polish           | ⏳                                |
 
@@ -100,14 +100,28 @@ review remediation: EXPLAIN preflight #22, redactor #23.
 
 ## Phase 5 — MRTR `input_required`
 
+**Status:** ✅ complete — 5a request-state codec + pipeline approval plumbing (PR #29); 5b
+`execute_query` elicitation flow + two-replica integration test (PR #30). Deviations from the
+✎ amendment (principal binding → Phase 6; exact-argument SHA-256 instead of canonicalized
+SQL; replay-within-TTL accepted, ADR-002 nonce store remains the follow-up) are recorded in
+`HANDOFF.md` §2.
+
 1. ✎ Mint/verify via SDK `createRequestStateCodec` (HMAC-SHA256, TTL ~2 min, `bind` =
    JWT `sub` + SHA-256(canonicalized SQL + limit)); payload carries only non-sensitive fields.
+   ✅ (5a) — codec TTL 120s, `bind` = request method in Phase 5 (no JWT exists yet); payload
+   `{ v, sql_sha256, limit, minted_at }`; principal binding lands with Phase 6 auth.
 2. Capability gate: emit `inputRequests` only when the client declares `elicitation.form`;
-   otherwise structured error suggesting `explain_query`/narrowing.
+   otherwise structured error suggesting `explain_query`/narrowing. ✅ (5b) — gate is
+   deliberately stricter than the SDK seam's `-32021` coverage check (a form-less client gets
+   the structured refusal, not a protocol error).
 3. Retry path: verify signature/expiry/`sub`/`sql_sha256`; re-run AST firewall + hard caps
-   before execution; log approval reason.
+   before execution; log approval reason. ✅ (5b) — signature/expiry via the seam hook;
+   `sql_sha256` + enforced limit via the pipeline's `approval_invalid` check; `sub` deferred
+   to Phase 6. The full pipeline (including AST firewall + hard caps) re-runs on every round.
 4. Two-replica integration test (separate processes sharing only the HMAC secret); tamper,
-   expiry, cross-user replay, and swapped-SQL cases all reject.
+   expiry, cross-user replay, and swapped-SQL cases all reject. ✅ (5b) — cross-process mint/
+   retry + tampered-state tests; expiry and bind-mismatch pinned at codec level (unit);
+   cross-user replay needs the Phase 6 principal binding.
 
 ## Phase 6 — Auth, rate limiting, audit, metrics
 
