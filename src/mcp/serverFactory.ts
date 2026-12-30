@@ -1,10 +1,28 @@
-import { McpServer, ResourceNotFoundError, ResourceTemplate } from '@modelcontextprotocol/server';
+import {
+  acceptedContent,
+  CLIENT_CAPABILITIES_META_KEY,
+  type InputRequiredResult,
+  inputRequired,
+  McpServer,
+  ResourceNotFoundError,
+  ResourceTemplate,
+  type ServerContext,
+} from '@modelcontextprotocol/server';
 import type { Pool } from 'pg'; // TYPE-ONLY — never import pg at runtime in src/mcp/
 import { z } from 'zod';
 import type { Catalog, CatalogTable } from '../db/catalog.js';
-import { runExecutePipeline, runExplainPipeline } from '../guard/queryPipeline.js';
+import {
+  type ExecutePipelineOutcome,
+  runExecutePipeline,
+  runExplainPipeline,
+} from '../guard/queryPipeline.js';
 import { findPiiRule, type Policy } from '../policy/schema.js';
-import { type MrtrRequestState, mrtrServerOptions } from './requestState.js';
+import {
+  isMrtrApprovalPayload,
+  type MrtrApprovalPayload,
+  type MrtrRequestState,
+  mrtrServerOptions,
+} from './requestState.js';
 
 /**
  * Stateless MCP server factory (`PLAN.md` Phase 4).
@@ -251,6 +269,75 @@ const readOnlyAnnotations = {
   openWorldHint: false,
 };
 
+/** Key of the one embedded approval request in `inputRequests`. */
+const APPROVAL_REQUEST_KEY = 'approval';
+
+/**
+ * The approval form the client renders — a single flat boolean, the shape the
+ * elicitation wire schema supports. Passed as a Standard Schema (zod) so the
+ * SDK's `inputRequired.elicit` converts it, and the same schema re-validates
+ * the untrusted round-2 response via `acceptedContent`.
+ */
+const approvalSchema = z.object({
+  approve: z
+    .boolean()
+    .describe('Approve executing this query despite exceeding soft cost budgets.'),
+});
+
+/**
+ * `PLAN.md` Phase 5 item 2 gate, deliberately stricter than the SDK seam
+ * (which accepts a bare `elicitation: {}` as form support): emit
+ * `inputRequests` only when the request's own envelope declares the
+ * form-elicitation capability, so a form-less client gets the structured
+ * refusal instead of a protocol `-32021`.
+ */
+function elicitationFormDeclared(ctx: ServerContext): boolean {
+  const envelope = ctx.mcpReq.envelope as Readonly<Record<string, unknown>> | undefined;
+  const capabilities = envelope?.[CLIENT_CAPABILITIES_META_KEY];
+  if (typeof capabilities !== 'object' || capabilities === null) {
+    return false;
+  }
+  const elicitation = (capabilities as { elicitation?: unknown }).elicitation;
+  if (typeof elicitation !== 'object' || elicitation === null) {
+    return false;
+  }
+  return (elicitation as { form?: unknown }).form !== undefined;
+}
+
+/**
+ * Mints the approval state and builds the `input_required` return value with
+ * an embedded form elicitation. The payload carries only non-sensitive fields
+ * (exact-SQL SHA-256 fingerprint, enforced row limit, mint timestamp) and
+ * reuses the pipeline's own fingerprint, so the round-2 comparison is exact
+ * by construction.
+ */
+async function requestApproval(
+  outcome: Extract<ExecutePipelineOutcome, { status: 'needs_confirmation' }>,
+  ctx: ServerContext,
+  mrtr: MrtrRequestState,
+): Promise<InputRequiredResult> {
+  const requestState = await mrtr.codec.mint(
+    {
+      v: 1,
+      sql_sha256: outcome.sqlFingerprint,
+      limit: outcome.enforcedLimit,
+      minted_at: new Date().toISOString(),
+    },
+    ctx,
+  );
+  return inputRequired({
+    requestState,
+    inputRequests: {
+      [APPROVAL_REQUEST_KEY]: inputRequired.elicit({
+        message:
+          'This query exceeds soft cost budgets (verdict NEEDS_CONFIRMATION). ' +
+          'Approve to execute it once, or narrow the query / inspect the plan with explain_query.',
+        requestedSchema: approvalSchema,
+      }),
+    },
+  });
+}
+
 function registerTools(server: McpServer, deps: QueryguardServerDeps): void {
   const { catalog, policy } = deps;
 
@@ -351,8 +438,38 @@ function registerTools(server: McpServer, deps: QueryguardServerDeps): void {
       }),
       annotations: readOnlyAnnotations,
     },
-    async ({ sql, params }) => {
-      const outcome = await runExecutePipeline(sql, deps, params);
+    async ({ sql, params }, ctx) => {
+      // Round 2+: the HMAC verify seam (mrtrServerOptions) has already
+      // decoded any echoed state before this handler runs — requestState()
+      // returns the codec's payload when MRTR is enabled, the raw
+      // attacker-controlled string when it is not, and undefined when the
+      // request carried none.
+      const verified = ctx.mcpReq.requestState<MrtrApprovalPayload>();
+      // The bare elicitation response is untrusted; acceptedContent validates
+      // it against the same schema we requested. Only an explicit accept with
+      // approve: true produces a grant.
+      const grant =
+        isMrtrApprovalPayload(verified) &&
+        acceptedContent(ctx.mcpReq.inputResponses, APPROVAL_REQUEST_KEY, approvalSchema)
+          ?.approve === true
+          ? { approved: { sqlSha256: verified.sql_sha256, limit: verified.limit } }
+          : undefined;
+
+      const outcome = await runExecutePipeline(sql, deps, params, grant);
+
+      if (outcome.status === 'needs_confirmation') {
+        // A presented-but-unauthorized state (declined or absent response, or
+        // a malformed payload) must never re-elicit — refuse so the client
+        // restarts the flow explicitly (no approval loop). A form-less client
+        // or disabled MRTR gets the structured refusal too (PLAN item 2).
+        if (verified !== undefined || deps.mrtr === undefined || !elicitationFormDeclared(ctx)) {
+          return {
+            ...jsonToolText(outcome),
+            isError: true,
+          };
+        }
+        return requestApproval(outcome, ctx, deps.mrtr);
+      }
       if (outcome.status !== 'complete') {
         return {
           ...jsonToolText(outcome),

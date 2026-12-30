@@ -41,6 +41,32 @@ export interface MrtrEnv {
 const MRTR_STATE_TTL_SECONDS = 120;
 
 /**
+ * Runtime shape guard for a decoded payload. The codec verifies the MAC and
+ * expiry, but the decoded JSON is still attacker-shaped in the sense that a
+ * leaked key or a future mint-site change could seal anything — the handler
+ * layer must not trust the payload's fields blindly.
+ */
+export function isMrtrApprovalPayload(value: unknown): value is MrtrApprovalPayload {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  const record = value as {
+    v?: unknown;
+    sql_sha256?: unknown;
+    limit?: unknown;
+    minted_at?: unknown;
+  };
+  return (
+    record.v === 1 &&
+    typeof record.sql_sha256 === 'string' &&
+    typeof record.limit === 'number' &&
+    Number.isInteger(record.limit) &&
+    record.limit > 0 &&
+    typeof record.minted_at === 'string'
+  );
+}
+
+/**
  * Builds the MRTR state from the environment. Returns `undefined` (MRTR
  * disabled — `NEEDS_CONFIRMATION` keeps its structured refusal) when
  * `MRTR_HMAC_SECRET` is unset or empty; a present-but-malformed secret fails
