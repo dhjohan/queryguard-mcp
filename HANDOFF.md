@@ -5,7 +5,7 @@ Rules live in [`AGENTS.md`](AGENTS.md) · design in [`ARCHITECTURE.md`](ARCHITEC
 roadmap in [`PLAN.md`](PLAN.md) · vulnerability reporting in [`SECURITY.md`](SECURITY.md).
 Update this file whenever project state changes materially; it is a log, not a rulebook.
 
-_Last updated: 2026-12-29 — Phase 3 complete (3a #16, 3b #17, 3c #24). A third-party security review of the Phase 1–3 code landed six remediation PRs (#20–#25): PII-oracle/firewall bypasses, denied functions, EXPLAIN preflight rollback + filter extraction, redactor byte cap + prototype safety, Phase 3c fixtures, and catalog/probe/verdict-matrix hardening (docs syncs #13, #15, #18, #19). The AST firewall, EXPLAIN cost preflight (`src/guard/explain.ts`), and OID-based redactor (`src/guard/redactor.ts`) are in place and hardened; the Phase 2c adversarial suite is pinned in `tests/unit/adversarial.test.ts`. Next: Phase 4 (stateless MCP server)._
+_Last updated: 2026-12-29 — Phase 4 complete (4a cursor executor + query pipeline #27; 4b MCP surface + HTTP wiring #28). The stateless MCP server now serves `server/discover`, three cacheable resources (`schema://catalog`, `schema://tables/{name}`, `policy://summary`), and three tools (`inspect_table`, `explain_query`, `execute_query`) backed by the full defense-in-depth pipeline (AST firewall → EXPLAIN budgets → `NO SCROLL` cursor → OID redactor); the 2026-07-28 protocol ladder (`-32020`/`-32021`/`-32022`) and legacy rejection are pinned by HTTP integration tests. Earlier: Phase 3 complete (3a #16, 3b #17, 3c #24) with review remediation #20–#25 (docs syncs #13, #15, #18, #19). Next: Phase 5 (MRTR `input_required`)._
 
 ## 1. Current state
 
@@ -18,7 +18,8 @@ _Last updated: 2026-12-29 — Phase 3 complete (3a #16, 3b #17, 3c #24). A third
 | Phase 1 (sandboxed DB + catalog)  | ✅ complete — 1a DB sandbox (PR #6); 1b catalog introspection (PR #7); 1c policy schema + loader (PR #10)                                                                                                                                                  |
 | Phase 2 (SQL AST firewall)        | ✅ complete — 2a core validation (PR #11); 2b PII oracle + CTE lineage (PR #12); 2c adversarial suite (PR #14)                                                                                                                                             |
 | Phase 3 (cost budgets + redactor) | ✅ complete — 3a EXPLAIN preflight (PR #16); 3b redactor (PR #17); 3c fixtures + unit tests (PR #24); hardened by review remediation #22, #23                                                                                                              |
-| Open pull requests                | none — all remediation + Phase 3c PRs (#20–#25) merged; Phase 3 complete, next is Phase 4                                                                                                                                                                  |
+| Phase 4 (stateless MCP server)    | ✅ complete — 4a cursor executor + query pipeline (PR #27); 4b MCP surface + HTTP wiring (PR #28)                                                                                                                                                          |
+| Open pull requests                | none — Phase 4 complete (#27, #28); next is Phase 5 (MRTR `input_required`)                                                                                                                                                                                |
 | Required CI contexts on `main`    | `Secret scan (gitleaks)`, `Repo hygiene`, `Build verify`, `Dependency audit`, and `Integration tests (Postgres)` — all five now produced by `ci.yml`; the last since PR #9 (compose sandbox + `npm run test:integration` on every PR), which unblocked #7. |
 | Local env                         | Windows + PowerShell, Node 22.17; `gitleaks` is not on PATH; a release binary is downloaded into the approved temp dir when needed (CI is the authoritative gate)                                                                                          |
 | GitHub admin settings             | private vuln reporting ON; Dependabot alerts + security updates ON; secret scanning + push protection ON; wiki OFF; non-provider patterns + validity checks still OFF (optional hardening)                                                                 |
@@ -54,6 +55,8 @@ _Last updated: 2026-12-29 — Phase 3 complete (3a #16, 3b #17, 3c #24). A third
 - **2026-12-29** — Remediation #23 (redactor): the byte cap is now measured in UTF-8 bytes and computed incrementally (O(n), with exact `{"rows":[]}` wrapper accounting); masked values are written via `Object.defineProperty` so a column named `__proto__` cannot bypass masking; `maskedColumns` is deduped. The hard_deny/null ordering is deliberately kept — panic only on a live (non-null) value, consistent with Phase 3b decision (1) and now pinned by a test.
 - **2026-12-29** — Remediation #24 (Phase 3c): verdict-pipeline explain fixtures (nested Seq Scan, Seq Scan under a cheap root, cost spike, soft zone) and redactor fixtures (alias-resistant masking, oversized nested JSON). Test-only; no `src/` change.
 - **2026-12-29** — Remediation #25 (low severity): the catalog excludes invalid indexes (`ix.indisvalid`); `/healthz` · `/readyz` match on the normalized path (query string / trailing slash ignored); the verdict-matrix schema rejects a mid-list catch-all (an empty `when` on a non-final rule would shadow every later rule).
+- **2026-12-29** — Phase 4a (PR #27) decisions: (1) `LIMIT` enforcement is a native `NO SCROLL` cursor (`DECLARE` / `FETCH <limit+1>` / `CLOSE` / `ROLLBACK` inside `BEGIN READ ONLY` + `SET LOCAL statement_timeout`) with `rowMode: 'array'` — no `pg-cursor` dependency, no SQL rewriting; duplicate columns are disambiguated to `name_2` before the OID redactor sees them (verified: `SELECT u.id, o.id …` returns two `id` fields). (2) The AST firewall gains `validateQuery(…, { allowExplain })`; the pipeline passes `allowExplain: false` because it wraps plain SELECTs in `EXPLAIN (FORMAT JSON)` itself. (3) `EXPLAIN`/`DECLARE` receive bind parameters via the extended protocol; trailing `;`/whitespace is stripped defensively (Postgres tolerates the terminator — verified — so this is hygiene, not a fix; nothing is appended after `cleanSql`, so trailing line comments are safe). (4) The executor's `finally` tolerates a failing `CLOSE` (a portal runtime error aborts the transaction; `CLOSE` then fails `25P02` — verified) and still runs `ROLLBACK` + release, destroying the connection if the rollback fails. (5) `NEEDS_CONFIRMATION` returns a structured refusal until Phase 5 wires MRTR.
+- **2026-12-29** — Phase 4b (PR #28) decisions: (1) `src/mcp/` delegates all query work to `src/guard/queryPipeline.ts`; it holds only a type-only `pg` import (precedent: `explain.ts`). (2) SDK 2.6.0 header rules pinned by tests: modern requests require `MCP-Protocol-Version` + `Mcp-Method`, and `Mcp-Name` for `tools/call` (mirrors `params.name`) and `resources/read` (mirrors `params.uri`) — missing/mismatched → `-32020` HTTP 400; the shared test helper `tests/helpers/mcpRpc.ts` satisfies them. (3) `MissingRequiredClientCapabilityError` takes `{ requiredCapabilities }` (not an array) → `-32021` HTTP 400; `ResourceNotFoundError` → `-32602`. (4) `tools/call` results get `resultType: 'complete'` stamped by the 2026 wire codec. (5) `HttpAppOptions` gains `serverDeps` + an optional `mcpServerFactory` test seam. (6) `policy://summary` exposes the full denied-function list and budget thresholds to any client — mandated by PLAN Phase 4, but a candidate to scope-gate behind auth (`schema:read`) in Phase 6.
 
 ## 3. Gotchas learned the hard way
 
@@ -89,10 +92,13 @@ clear error if `:5432` is unreachable. Raw output goes in the PR.
    #22 — `ROLLBACK` in `finally`, filter-extraction sanitization); 3b redactor (PR #17; hardened
    by #23 — UTF-8 byte cap, `__proto__`-safe masking, deduped `maskedColumns`); 3c fixtures +
    unit tests (PR #24).
-3. **Phase 4** stateless MCP server (tools/resources; `PLAN.md`) — **next** (Phases 1–3 complete
-   and review-remediated via #20–#25).
-4. Open follow-ups: enable secret-scanning non-provider patterns + validity checks (admin UI);
-   TypeScript 7 upgrade evaluation; MRTR replay nonce store (ADR 002 candidate).
+3. **Phase 4** stateless MCP server (tools/resources; `PLAN.md`) — ✅ complete: 4a cursor executor +
+   query pipeline (PR #27); 4b MCP surface + HTTP wiring (PR #28).
+4. **Phase 5** MRTR `input_required` — **next**: replace the `needs_confirmation` refusal in
+   `src/guard/queryPipeline.ts`; mint/verify via the SDK request-state codec (PLAN Phase 5).
+5. Open follow-ups: enable secret-scanning non-provider patterns + validity checks (admin UI);
+   TypeScript 7 upgrade evaluation; MRTR replay nonce store (ADR 002 candidate); scope-gate
+   `policy://summary` behind auth in Phase 6.
 
 ## 6. Pointers
 

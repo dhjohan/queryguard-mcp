@@ -9,7 +9,7 @@ Project docs: `ARCHITECTURE.md` (design), `PLAN.md` (roadmap), `HANDOFF.md` (sta
 
 ## Build state
 
-Step 1 (bootstrap) landed: toolchain, lockfile, CI build/audit jobs, first passing smoke test. Next: Phase 1. Implementation plan: Phase 0 (bootstrap) → Phase 1 (sandboxed DB + catalog) → Phase 2 (AST firewall) → Phase 3 (cost budgets + redactor) → Phase 4 (stateless MCP server) → Phase 5 (MRTR `input_required` flow) → Phase 6 (auth, rate limiting, audit, metrics) → Phase 7 (adversarial suite + demo). Do not skip ahead. One step = one branch = one PR.
+Phases 1–4 landed: sandboxed DB + catalog, SQL AST firewall, EXPLAIN cost budgets + PII redactor, and the stateless MCP server (three tools/resources over the 2026-07-28 protocol, `legacy: 'reject'`). Next: Phase 5 (MRTR `input_required`). Implementation plan: Phase 0 (bootstrap) → Phase 1 (sandboxed DB + catalog) → Phase 2 (AST firewall) → Phase 3 (cost budgets + redactor) → Phase 4 (stateless MCP server) → Phase 5 (MRTR `input_required` flow) → Phase 6 (auth, rate limiting, audit, metrics) → Phase 7 (adversarial suite + demo). Do not skip ahead. One step = one branch = one PR.
 
 ## Commands
 
