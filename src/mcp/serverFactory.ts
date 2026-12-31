@@ -6,10 +6,12 @@ import {
   McpServer,
   ResourceNotFoundError,
   ResourceTemplate,
+  requireScopes,
   type ServerContext,
 } from '@modelcontextprotocol/server';
 import type { Pool } from 'pg'; // TYPE-ONLY — never import pg at runtime in src/mcp/
 import { z } from 'zod';
+import { readAuthScopes } from '../auth/context.js';
 import type { Catalog, CatalogTable } from '../db/catalog.js';
 import {
   type ExecutePipelineOutcome,
@@ -159,6 +161,7 @@ function registerResources(server: McpServer, deps: QueryguardServerDeps): void 
       description: 'Allowlisted tables and views with row estimates, sizes, and PII counts.',
       mimeType: 'application/json',
       cacheHint: cacheHintPublic,
+      scopeChallenge: requireScopes('schema:read'),
     },
     async (uri) => {
       const snapshot = await catalog.getSnapshot();
@@ -216,6 +219,7 @@ function registerResources(server: McpServer, deps: QueryguardServerDeps): void 
       description: 'Column types, nullability, PII masking rules, and indexes for one table.',
       mimeType: 'application/json',
       cacheHint: cacheHintPublic,
+      scopeChallenge: requireScopes('schema:read'),
     },
     async (uri, variables) => {
       const rawName = typeof variables.name === 'string' ? variables.name : '';
@@ -247,6 +251,7 @@ function registerResources(server: McpServer, deps: QueryguardServerDeps): void 
       description: 'Active schema allowlist, row/byte limits, EXPLAIN cost budgets, and PII rules.',
       mimeType: 'application/json',
       cacheHint: cacheHintPublic,
+      scopeChallenge: requireScopes('schema:read'),
     },
     async (uri) => ({
       contents: [
@@ -268,6 +273,29 @@ const readOnlyAnnotations = {
   idempotentHint: true,
   openWorldHint: false,
 };
+
+/** Phase 6a step-up scope required to approve an over-budget query. */
+const APPROVAL_SCOPE = 'query:approve_expensive';
+
+/**
+ * True when auth is enabled and the token lacks the `query:approve_expensive`
+ * step-up scope. Auth-disabled principals (no authInfo) keep the existing
+ * behavior - enforcement for them is the HTTP edge's job, not this handler's.
+ */
+function lacksApprovalScope(ctx: ServerContext): boolean {
+  const scopes = readAuthScopes(ctx);
+  return scopes !== undefined && !scopes.includes(APPROVAL_SCOPE);
+}
+
+/** Structured refusal for the missing step-up scope (never executes, never re-elicits). */
+function insufficientScopePayload(): Record<string, unknown> {
+  return {
+    error: 'insufficient_scope',
+    message: 'Approving an over-budget query requires the query:approve_expensive scope.',
+    required_scope: APPROVAL_SCOPE,
+    hint: 'Narrow the query, inspect the plan with explain_query, or retry with a token that carries query:approve_expensive.',
+  };
+}
 
 /** Key of the one embedded approval request in `inputRequests`. */
 const APPROVAL_REQUEST_KEY = 'approval';
@@ -352,6 +380,7 @@ function registerTools(server: McpServer, deps: QueryguardServerDeps): void {
         table: z.string().min(1).max(128).describe('Table name (e.g. "users" or "public.users").'),
       }),
       annotations: readOnlyAnnotations,
+      scopeChallenge: requireScopes('schema:read'),
     },
     async ({ table }) => {
       const parsed = parseQualifiedTableName(table, policy.schemas.allowed);
@@ -406,6 +435,7 @@ function registerTools(server: McpServer, deps: QueryguardServerDeps): void {
           .describe('Optional positional bind parameters ($1, $2, ...).'),
       }),
       annotations: readOnlyAnnotations,
+      scopeChallenge: requireScopes('query:explain'),
     },
     async ({ sql, params }) => {
       const outcome = await runExplainPipeline(sql, deps, params);
@@ -437,6 +467,7 @@ function registerTools(server: McpServer, deps: QueryguardServerDeps): void {
           .describe('Optional positional bind parameters ($1, $2, ...).'),
       }),
       annotations: readOnlyAnnotations,
+      scopeChallenge: requireScopes('query:execute'),
     },
     async ({ sql, params }, ctx) => {
       // Round 2+: the HMAC verify seam (mrtrServerOptions) has already
@@ -445,6 +476,15 @@ function registerTools(server: McpServer, deps: QueryguardServerDeps): void {
       // attacker-controlled string when it is not, and undefined when the
       // request carried none.
       const verified = ctx.mcpReq.requestState<MrtrApprovalPayload>();
+      // Phase 6a step-up: presenting an approval requires the
+      // query:approve_expensive scope - refuse before acting on it.
+      const stepUp = lacksApprovalScope(ctx);
+      if (stepUp && verified !== undefined) {
+        return {
+          ...jsonToolText(insufficientScopePayload()),
+          isError: true,
+        };
+      }
       // The bare elicitation response is untrusted; acceptedContent validates
       // it against the same schema we requested. Only an explicit accept with
       // approve: true produces a grant.
@@ -458,8 +498,16 @@ function registerTools(server: McpServer, deps: QueryguardServerDeps): void {
       const outcome = await runExecutePipeline(sql, deps, params, grant);
 
       if (outcome.status === 'needs_confirmation') {
+        // Phase 6a step-up: without query:approve_expensive the over-budget
+        // path is a structured refusal - never executes, never re-elicits.
+        if (stepUp) {
+          return {
+            ...jsonToolText(insufficientScopePayload()),
+            isError: true,
+          };
+        }
         // A presented-but-unauthorized state (declined or absent response, or
-        // a malformed payload) must never re-elicit — refuse so the client
+        // a malformed payload) must never re-elicit - refuse so the client
         // restarts the flow explicitly (no approval loop). A form-less client
         // or disabled MRTR gets the structured refusal too (PLAN item 2).
         if (verified !== undefined || deps.mrtr === undefined || !elicitationFormDeclared(ctx)) {

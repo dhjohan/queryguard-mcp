@@ -8,11 +8,13 @@ import {
 import { logger } from '../../src/observability/logger.js';
 
 /**
- * Phase 5a unit suite: the MRTR request-state wiring around the SDK codec —
+ * Phase 5a unit suite: the MRTR request-state wiring around the SDK codec -
  * mint/verify round-trip, tamper/expiry/bind-mismatch rejection, key
  * length enforcement, environment semantics, and the `McpServer` options
- * spread. The codec itself is SDK code; these tests pin the contract the
- * pipeline and the HTTP surface rely on.
+ * spread. Phase 6a extends the bind to the authenticated principal
+ * (`[sub, method]`), tested here per principal. The codec itself is SDK
+ * code; these tests pin the contract the pipeline and the HTTP surface
+ * rely on.
  */
 
 const KEY = 'k'.repeat(48);
@@ -24,9 +26,18 @@ const PAYLOAD: MrtrApprovalPayload = {
   minted_at: new Date('2026-12-30T00:00:00.000Z').toISOString(),
 };
 
-/** Minimal `ServerContext` stub — the bind hook reads only `mcpReq.method`. */
-function ctx(method: string): ServerContext {
-  return { mcpReq: { method } } as unknown as ServerContext;
+/**
+ * Minimal `ServerContext` stub. The bind hook reads `mcpReq.method` and
+ * (Phase 6a) the authenticated principal from `http.authInfo.extra.sub`.
+ */
+function ctx(method: string, principal?: string): ServerContext {
+  if (principal === undefined) {
+    return { mcpReq: { method } } as unknown as ServerContext;
+  }
+  return {
+    mcpReq: { method },
+    http: { authInfo: { extra: { sub: principal } } },
+  } as unknown as ServerContext;
 }
 
 function codec(ttlSeconds = 120) {
@@ -94,6 +105,30 @@ describe('Phase 5a — MRTR request-state codec wiring', () => {
       await expect(mrtr.codec.verify(state, ctx('tools/call'))).resolves.toEqual(PAYLOAD);
     });
 
+    it('binds the state to the authenticated principal (alice cannot replay as bob)', async () => {
+      const mrtr = createMrtrRequestState({ MRTR_HMAC_SECRET: KEY });
+      if (mrtr === undefined) {
+        throw new Error('narrowing guard');
+      }
+      const state = await mrtr.codec.mint(PAYLOAD, ctx('tools/call', 'alice'));
+      await expect(mrtr.codec.verify(state, ctx('tools/call', 'alice'))).resolves.toEqual(PAYLOAD);
+      // alice -> bob bind mismatch: a state minted for alice is refused for bob.
+      await expect(mrtr.codec.verify(state, ctx('tools/call', 'bob'))).rejects.toThrow(/^bind$/);
+      // Same principal, different method: also refused.
+      await expect(mrtr.codec.verify(state, ctx('resources/read', 'alice'))).rejects.toThrow(
+        /^bind$/,
+      );
+    });
+
+    it('binds anonymous principals (auth disabled) to a stable anon bind', async () => {
+      const mrtr = createMrtrRequestState({ MRTR_HMAC_SECRET: KEY });
+      if (mrtr === undefined) {
+        throw new Error('narrowing guard');
+      }
+      const state = await mrtr.codec.mint(PAYLOAD, ctx('tools/call'));
+      await expect(mrtr.codec.verify(state, ctx('tools/call'))).resolves.toEqual(PAYLOAD);
+    });
+
     it('fails loudly on a present-but-malformed secret (RangeError)', () => {
       expect(() => createMrtrRequestState({ MRTR_HMAC_SECRET: 'short' })).toThrow(RangeError);
     });
@@ -116,7 +151,7 @@ describe('Phase 5a — MRTR request-state codec wiring', () => {
 
       const state = await mrtr.codec.mint(PAYLOAD, ctx('tools/call'));
       expect(await verify?.(state, ctx('tools/call'))).toEqual(PAYLOAD);
-      // The hook delegates to the codec, so the method bind still applies.
+      // The hook delegates to the codec, so the principal+method bind still applies.
       await expect(verify?.(state, ctx('resources/read'))).rejects.toThrow(/^bind$/);
     });
   });

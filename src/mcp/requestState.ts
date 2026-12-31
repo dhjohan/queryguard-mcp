@@ -4,6 +4,7 @@ import {
   type ServerContext,
   type ServerOptions,
 } from '@modelcontextprotocol/server';
+import { readAuthSubject } from '../auth/context.js';
 import { logger } from '../observability/logger.js';
 
 /**
@@ -84,9 +85,10 @@ export function createMrtrRequestState(env: MrtrEnv = process.env): MrtrRequestS
   const codec = createRequestStateCodec<MrtrApprovalPayload>({
     key: secret,
     ttlSeconds: MRTR_STATE_TTL_SECONDS,
-    // Phase 5 binds state to the request method only; Phase 6 prepends the
-    // authenticated principal (ctx.http?.authInfo) to this string.
-    bind: (ctx) => ctx.mcpReq.method,
+    // Phase 6a: bind state to the authenticated principal (signed into the
+    // MAC) plus the method, so a state minted for alice cannot be echoed by
+    // bob. Auth-disabled principals bind to 'anon' uniformly.
+    bind: (ctx) => JSON.stringify([readAuthSubject(ctx) ?? 'anon', ctx.mcpReq.method]),
   });
   return { codec };
 }
