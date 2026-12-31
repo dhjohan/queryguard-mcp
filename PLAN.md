@@ -17,7 +17,7 @@ design: `ARCHITECTURE.md` · state: `HANDOFF.md`.
 | Phase 4  | Stateless MCP server (tools/resources)                           | ✅ merged (#27, #28)               |
 | Phase 5  | Human-in-the-loop `input_required` (MRTR)                        | ✅ merged (#29, #30)               |
 | Phase 6  | Auth, rate limiting, audit, metrics                              | ✅ merged (6a #34, 6b #35, 6c #36) |
-| Phase 7  | Adversarial suite + multi-replica demo + README polish           | ⏳                                 |
+| Phase 7  | Adversarial suite + multi-replica demo + README polish           | ✅ merged (#38, #39, #40, #41)     |
 
 > **Post-review remediation (2026-12-29).** A third-party security review of the Phase 1–3
 > code landed six hardening PRs: #20 (PII-oracle / firewall bypasses), #21 (denied functions),
@@ -153,15 +153,26 @@ SQL; replay-within-TTL accepted, ADR-002 nonce store remains the follow-up) are 
 
 ## Phase 7 — Adversarial matrix, demo, polish
 
+**Status:** 7a ✅ (#38) · 7b ✅ (#39) · 7c ✅ (#40) · 7d ✅ (#41, this PR).
+
 1. docker-compose: Postgres + two replicas + nginx round-robin; script proves
    discover → `input_required` (replica A) → retry `complete` (replica B), no sticky sessions.
+   ✅ shipped as the `demo` compose profile + `npm run demo` (`scripts/demo-mrtr.ts`, #39);
+   cross-replica redemption verified live and printed via the nginx `X-Upstream` header.
 2. Publish the pass/fail adversarial matrix in README (stacked statements, obfuscation,
    dangerous functions, PII oracles/aliases/JSON, hard secrets, header spoofing,
    tampered/expired/swapped/cross-user `requestState`, wrong-audience JWT).
+   ✅ shipped in the README (#41); every row cites the pinning test file.
 3. Latency breakdown p50/p95/p99: AST parse vs EXPLAIN preflight vs execution+masking.
+   ✅ `npm run bench` (`scripts/bench.ts`, #40).
 4. ADRs: `001-libpg-query-wasm-over-regex.md`, `002-stateless-mrtr-hmac-request-state.md`,
    `003-catalog-backed-pii-masking-and-oracle-defense.md`.
+   ✅ shipped as `docs/adr/001–003.md` (#38).
 5. README + 60–90 s demo GIF; one-command quickstart.
+   ✅ README polish: adversarial matrix, demo instructions, bench table, quickstart (#41).
+   ✗ Demo GIF **not** produced — no honest capture tooling in the dev environment; the
+   `npm run demo` output in PR #39 stands in. Follow-up: record a GIF (or asciinema) of
+   the demo flow in a browser/terminal capture tool and link it from the README.
 
 ## MVP cutline (if time-boxed)
 
