@@ -16,7 +16,8 @@
     "test": "vitest run --project unit",
     "test:integration": "vitest run --project integration",
     "dev": "tsx watch src/index.ts",
-    "demo": "tsx scripts/demo-mrtr.ts"
+    "demo": "tsx scripts/demo-mrtr.ts",
+    "bench": "tsx scripts/bench.ts"
   },
   "dependencies": {
     "@libpg-query/parser": "^18.0.0",
