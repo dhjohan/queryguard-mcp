@@ -73,6 +73,7 @@ export type ExplainPipelineOutcome =
       sqlFingerprint: string;
       code: PreflightError['code'];
       message: string;
+      tables: readonly string[];
     };
 
 export type ExecutePipelineOutcome =
@@ -87,6 +88,7 @@ export type ExecutePipelineOutcome =
       maskedColumns: readonly string[];
       explainSummary: ExplainSummary;
       executionMs: number;
+      tables: readonly string[];
     }
   | {
       status: 'ast_denied';
@@ -100,6 +102,7 @@ export type ExecutePipelineOutcome =
       sqlFingerprint: string;
       explainSummary: ExplainSummary;
       suggestion: string;
+      tables: readonly string[];
     }
   | {
       status: 'needs_confirmation';
@@ -107,17 +110,20 @@ export type ExecutePipelineOutcome =
       enforcedLimit: number;
       explainSummary: ExplainSummary;
       suggestion: string;
+      tables: readonly string[];
     }
   | {
       status: 'approval_invalid';
       sqlFingerprint: string;
       reason: string;
+      tables: readonly string[];
     }
   | {
       status: 'error';
       sqlFingerprint: string;
       code: string;
       message: string;
+      tables: readonly string[];
     };
 
 function buildPreflightErrorMessage(error: PreflightError): string {
@@ -224,6 +230,7 @@ export async function runExplainPipeline(
         sqlFingerprint,
         code: error.code,
         message: buildPreflightErrorMessage(error),
+        tables: ast.tables,
       };
     }
     throw error;
@@ -256,6 +263,7 @@ export async function runExecutePipeline(
       sqlFingerprint: explainOutcome.sqlFingerprint,
       code: explainOutcome.code,
       message: explainOutcome.message,
+      tables: explainOutcome.tables,
     };
   }
 
@@ -272,6 +280,7 @@ export async function runExecutePipeline(
       explainSummary: explain,
       suggestion:
         'Query exceeds hard cost or Seq Scan budgets. Add indexed filters or narrow the query, then verify with explain_query.',
+      tables: explainOutcome.tables,
     };
   }
 
@@ -287,6 +296,7 @@ export async function runExecutePipeline(
           status: 'approval_invalid',
           sqlFingerprint,
           reason: 'approval grant does not match this query or row limit',
+          tables: explainOutcome.tables,
         };
       }
       logger.info(
@@ -306,6 +316,7 @@ export async function runExecutePipeline(
         explainSummary: explain,
         suggestion:
           'Query exceeds soft cost budgets and requires confirmation. Narrow the query with indexed filters, inspect the plan with explain_query, or retry with an approved requestState.',
+        tables: explainOutcome.tables,
       };
     }
   }
@@ -339,6 +350,7 @@ export async function runExecutePipeline(
       maskedColumns: redacted.maskedColumns,
       explainSummary: explain,
       executionMs: executed.executionMs,
+      tables: explainOutcome.tables,
     };
     if (truncationReason !== undefined) {
       result.truncationReason = truncationReason;
@@ -365,6 +377,7 @@ export async function runExecutePipeline(
         sqlFingerprint,
         code: error.code,
         message: 'query blocked by hard-secret protection guard',
+        tables: explainOutcome.tables,
       };
     }
     if (error instanceof QueryExecutionError) {
@@ -373,6 +386,7 @@ export async function runExecutePipeline(
         sqlFingerprint,
         code: error.pgCode ?? error.code,
         message: buildExecutionErrorMessage(error),
+        tables: explainOutcome.tables,
       };
     }
     throw error;

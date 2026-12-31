@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import {
   localhostHostValidation,
@@ -16,6 +17,8 @@ import type { AuthRuntime } from './auth/jwt.js';
 import { normalizeRateLimitToolKey, TokenBucketRateLimiter } from './auth/rateLimit.js';
 import { createQueryguardServer, type QueryguardServerDeps } from './mcp/serverFactory.js';
 import { logger } from './observability/logger.js';
+import type { Metrics } from './observability/metrics.js';
+import { parseTraceId, runWithRequestContext } from './observability/requestContext.js';
 
 export interface HttpApp {
   server: Server;
@@ -50,6 +53,17 @@ export interface HttpAppOptions {
    * MCP handler.
    */
   rateLimiter?: TokenBucketRateLimiter | false;
+  /**
+   * Metrics registry served by `GET /metrics` (Phase 6c). Undefined disables
+   * the route (404), as does an unset `metricsToken` - metrics must never be
+   * served unauthenticated.
+   */
+  metrics?: Metrics;
+  /**
+   * Bearer token required to scrape `/metrics`. Unset/empty -> the route
+   * answers 404. Compared via SHA-256 + `timingSafeEqual`.
+   */
+  metricsToken?: string;
 }
 
 /**
@@ -157,6 +171,67 @@ function serveProtectedResourceMetadata(
   res.end(body);
 }
 
+/** Extracts a Bearer credential from an Authorization header value (scheme is case-insensitive). */
+function extractBearerToken(header: string | string[] | undefined): string | undefined {
+  const raw = Array.isArray(header) ? header[0] : header;
+  if (raw === undefined) {
+    return undefined;
+  }
+  const match = /^Bearer\s+(.+)$/i.exec(raw.trim());
+  return match?.[1];
+}
+
+/** Compares two bearer tokens via SHA-256 digests (constant time, no length leak). */
+function metricsTokenMatches(presented: string, expected: string): boolean {
+  const a = createHash('sha256').update(presented).digest();
+  const b = createHash('sha256').update(expected).digest();
+  return timingSafeEqual(a, b);
+}
+
+/**
+ * Serves the Prometheus text exposition (Phase 6c). Undefined registry or
+ * token answers 404 (indistinguishable from "no such route"); otherwise a
+ * valid `Authorization: Bearer <metricsToken>` is required. Deliberately not
+ * host/origin gated, rate limited, or audited - scrapers poll in the open.
+ */
+function serveMetrics(
+  req: IncomingMessage,
+  res: ServerResponse,
+  metrics: Metrics | undefined,
+  metricsToken: string | undefined,
+): void {
+  if (metrics === undefined || metricsToken === undefined || metricsToken === '') {
+    respondJson(res, 404, { error: 'not_found' });
+    return;
+  }
+  const method = req.method ?? 'GET';
+  if (method !== 'GET' && method !== 'HEAD') {
+    res.writeHead(405, { allow: 'GET, HEAD', 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'method_not_allowed' }));
+    return;
+  }
+  const presented = extractBearerToken(req.headers.authorization);
+  if (presented === undefined || !metricsTokenMatches(presented, metricsToken)) {
+    res.writeHead(401, {
+      'content-type': 'application/json',
+      'www-authenticate': 'Bearer realm="metrics", error="invalid_token"',
+    });
+    res.end(JSON.stringify({ error: 'invalid_token' }));
+    return;
+  }
+  const body = Buffer.from(metrics.render(), 'utf8');
+  res.writeHead(200, {
+    'content-type': 'text/plain; version=0.0.4; charset=utf-8',
+    'content-length': String(body.length),
+    'cache-control': 'no-store',
+  });
+  if (method === 'HEAD') {
+    res.end();
+    return;
+  }
+  res.end(body);
+}
+
 /** Thrown when a POST body exceeds MAX_BODY_BYTES. */
 class PayloadTooLargeError extends Error {
   override readonly name = 'PayloadTooLargeError';
@@ -214,17 +289,22 @@ function replayAdapterRequest(
  * 2026-07-28 MCP endpoint (`legacy: 'reject'` - 2025-era traffic is refused
  * with the unsupported-protocol-version error). Host/Origin guards run in
  * front of the MCP route; `/healthz` and `/readyz` stay open for probes.
- * When `auth` is set, the RFC 9728 discovery document is served
+ * `/metrics` (Phase 6c) is served only when a `METRICS_TOKEN` is configured,
+ * requires `Authorization: Bearer <token>`, and renders the Prometheus text
+ * exposition. When `auth` is set, the RFC 9728 discovery document is served
  * unauthenticated and every other MCP request must carry a valid bearer
  * token (challenges are answered before the MCP handler sees the request).
  * The Phase 6b token-bucket limiter runs after auth, before the MCP handler
- * (429 + `Retry-After` when a principal's bucket is exhausted); probes and
- * the discovery document are never limited. When the limiter is enabled the
- * POST body is buffered (4 MiB cap) so the tool key can be classified; the
- * parsed body is then handed to the MCP handler pre-parsed.
+ * (429 + `Retry-After` when a principal's bucket is exhausted); probes, the
+ * discovery document and `/metrics` are never limited. When the limiter is
+ * enabled the POST body is buffered (4 MiB cap) so the tool key can be
+ * classified; the parsed body is then handed to the MCP handler pre-parsed.
+ * An `x-request-id` (bounded, safe charset) is bound to the async request
+ * context for the audit trail.
  */
 export function createHttpApp(options: HttpAppOptions = {}): HttpApp {
-  const { readinessCheck, serverDeps, mcpServerFactory, auth, rateLimiter } = options;
+  const { readinessCheck, serverDeps, mcpServerFactory, auth, rateLimiter, metrics, metricsToken } =
+    options;
   const limiter =
     rateLimiter === undefined
       ? new TokenBucketRateLimiter()
@@ -270,6 +350,8 @@ export function createHttpApp(options: HttpAppOptions = {}): HttpApp {
       probePath = probePath.slice(0, -1);
     }
 
+    const traceId = parseTraceId(req.headers['x-request-id']);
+
     const handle = async (): Promise<void> => {
       if (probePath === '/healthz') {
         res.writeHead(200, { 'content-type': 'application/json' });
@@ -278,6 +360,10 @@ export function createHttpApp(options: HttpAppOptions = {}): HttpApp {
       }
       if (probePath === '/readyz') {
         await handleReadiness(res);
+        return;
+      }
+      if (probePath === '/metrics') {
+        serveMetrics(req, res, metrics, metricsToken);
         return;
       }
       if (auth !== undefined && isProtectedResourcePath(probePath)) {
@@ -348,15 +434,21 @@ export function createHttpApp(options: HttpAppOptions = {}): HttpApp {
         }
         if (parsed !== undefined) {
           // Hand the already-parsed message straight to the MCP handler.
-          await nodeHandler(toAdapterRequest(req, authInfo), res, parsed);
+          await runWithRequestContext({ traceId }, () =>
+            nodeHandler(toAdapterRequest(req, authInfo), res, parsed),
+          );
           return;
         }
         // Unparseable body: replay the buffered bytes so the MCP handler's
         // own parse-error path sees the exact same input as before.
-        await nodeHandler(replayAdapterRequest(req, authInfo, raw), res);
+        await runWithRequestContext({ traceId }, () =>
+          nodeHandler(replayAdapterRequest(req, authInfo, raw), res),
+        );
         return;
       }
-      await nodeHandler(toAdapterRequest(req, authInfo), res);
+      await runWithRequestContext({ traceId }, () =>
+        nodeHandler(toAdapterRequest(req, authInfo), res),
+      );
     };
 
     void handle().catch((error: unknown) => {
