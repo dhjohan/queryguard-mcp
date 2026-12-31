@@ -43,6 +43,7 @@ if (mrtr === undefined) {
 }
 
 const app = createHttpApp({
+  rateLimiter: false,
   serverDeps: {
     pool,
     policy: strictPolicy,

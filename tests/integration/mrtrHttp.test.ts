@@ -103,11 +103,15 @@ describe('Phase 5b — MRTR input_required flow (integration)', () => {
     mrtrApp = createHttpApp({
       readinessCheck: () => checkPoolHealth(pool),
       serverDeps: { pool, policy: strictPolicy, catalog, mrtr },
+      rateLimiter: false,
     });
     // Same strict policy, MRTR disabled (no secret): soft-zone queries must
     // keep the structured refusal even when the client declares the form
     // capability (fail-safe, not fail-open).
-    plainApp = createHttpApp({ serverDeps: { pool, policy: strictPolicy, catalog } });
+    plainApp = createHttpApp({
+      serverDeps: { pool, policy: strictPolicy, catalog },
+      rateLimiter: false,
+    });
     await new Promise<void>((resolve) => mrtrApp.server.listen(0, resolve));
     await new Promise<void>((resolve) => plainApp.server.listen(0, resolve));
     mrtrUrl = `http://127.0.0.1:${(mrtrApp.server.address() as AddressInfo).port}`;

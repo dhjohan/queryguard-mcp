@@ -17,6 +17,11 @@ export default defineConfig({
           name: 'integration',
           include: ['tests/integration/**/*.test.ts'],
           environment: 'node',
+          // Integration files share one Postgres; pg_stat_activity/pg_cursors
+          // assertions are cluster-wide, so files run sequentially to keep
+          // them deterministic (parallel forks produced spurious idle-in-
+          // transaction counts).
+          fileParallelism: false,
         },
       },
     ],

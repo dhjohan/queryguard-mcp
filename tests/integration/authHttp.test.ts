@@ -110,6 +110,7 @@ describe('Phase 6a - bearer auth over HTTP (integration)', () => {
       readinessCheck: () => checkPoolHealth(pool),
       serverDeps: { pool, policy: strictPolicy, catalog, mrtr },
       auth,
+      rateLimiter: false,
     });
     await new Promise<void>((resolve) => app.server.listen(0, resolve));
     baseUrl = `http://127.0.0.1:${(app.server.address() as AddressInfo).port}`;
