@@ -18,3 +18,37 @@ services:
       timeout: 5s
       retries: 30
       start_period: 30s
+
+  # ---- Phase 7 demo profile (`docker compose --profile demo up -d --wait`) ----
+  # Two identical replicas behind nginx round-robin. Deliberately kept OUT of the
+  # default profile so `docker compose up -d --wait` (CI, local dev) is unchanged.
+  # Auth is disabled (dev posture: NODE_ENV is not production, no AUTH_* set) —
+  # this profile is a local, synthetic-data walkthrough, never a deployment recipe.
+  # MRTR_HMAC_SECRET below is a public demo value, not a credential; the HMAC
+  # states it signs approve nothing beyond this throwaway sandbox.
+  replica-a: &replica
+    build: .
+    profiles: ["demo"]
+    environment:
+      DATABASE_URL: postgres://queryguard_ro:change_me_local_only@postgres:5432/queryguard
+      # Demo-only HMAC key (32+ bytes). Never reuse; delete with the profile.
+      MRTR_HMAC_SECRET: demo-only-insecure-key-0000000000000000000000000000
+      POLICY_PATH: /app/db/policy.demo.yaml
+      PORT: 3000
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  replica-b:
+    <<: *replica
+
+  nginx:
+    image: nginx:1.29-alpine
+    profiles: ["demo"]
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./deploy/nginx-demo.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      - replica-a
+      - replica-b

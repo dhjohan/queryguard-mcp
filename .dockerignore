@@ -1,0 +1,27 @@
+# VCS / CI
+.git
+.github
+
+# Toolchain artifacts (rebuilt inside the image)
+node_modules
+dist
+coverage
+
+# Local environment and scratch
+.env
+.env.*
+*.log
+repomix-output.xml
+
+# Everything not needed to build/run the server
+tests
+docs
+scripts
+deploy
+README.md
+PLAN.md
+HANDOFF.md
+ARCHITECTURE.md
+SECURITY.md
+AGENTS.md
+docker-compose.yml

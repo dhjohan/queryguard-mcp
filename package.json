@@ -15,7 +15,8 @@
     "format": "biome check --write .",
     "test": "vitest run --project unit",
     "test:integration": "vitest run --project integration",
-    "dev": "tsx watch src/index.ts"
+    "dev": "tsx watch src/index.ts",
+    "demo": "tsx scripts/demo-mrtr.ts"
   },
   "dependencies": {
     "@libpg-query/parser": "^18.0.0",
