@@ -171,14 +171,29 @@ function serveProtectedResourceMetadata(
   res.end(body);
 }
 
-/** Extracts a Bearer credential from an Authorization header value (scheme is case-insensitive). */
+/**
+ * Extracts a Bearer credential from an Authorization header value (scheme is
+ * case-insensitive). Hand-rolled instead of `/^Bearer\s+(.+)$/i`, which is
+ * polynomial on pathological inputs (CodeQL js/polynomial-redos); this scan
+ * is strictly linear. RFC 6750 defines SP after the scheme; runs of
+ * space/tab are tolerated, exactly one token is returned.
+ */
 function extractBearerToken(header: string | string[] | undefined): string | undefined {
   const raw = Array.isArray(header) ? header[0] : header;
   if (raw === undefined) {
     return undefined;
   }
-  const match = /^Bearer\s+(.+)$/i.exec(raw.trim());
-  return match?.[1];
+  const trimmed = raw.trim();
+  if (!trimmed.toLowerCase().startsWith('bearer')) {
+    return undefined;
+  }
+  const rest = trimmed.slice('bearer'.length);
+  const token = rest.trimStart();
+  if (token.length === 0 || token === rest) {
+    // No whitespace between scheme and credentials (or nothing left).
+    return undefined;
+  }
+  return token;
 }
 
 /** Compares two bearer tokens via SHA-256 digests (constant time, no length leak). */

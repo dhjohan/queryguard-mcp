@@ -92,6 +92,24 @@ describe('Phase 6c - /metrics endpoint (integration)', () => {
       });
       expect(wrongToken.status).toBe(401);
 
+      // Bare scheme with no credential is not a valid bearer header.
+      const bareScheme = await fetch(`${baseUrl}/metrics`, {
+        headers: { authorization: 'Bearer' },
+      });
+      expect(bareScheme.status).toBe(401);
+
+      // Scheme must be exactly "bearer" (case-insensitive), followed by whitespace.
+      const gluedScheme = await fetch(`${baseUrl}/metrics`, {
+        headers: { authorization: `bearerx ${METRICS_TOKEN}` },
+      });
+      expect(gluedScheme.status).toBe(401);
+
+      // Scheme match is case-insensitive.
+      const lowercaseScheme = await fetch(`${baseUrl}/metrics`, {
+        headers: { authorization: `bearer ${METRICS_TOKEN}` },
+      });
+      expect(lowercaseScheme.status).toBe(200);
+
       const res = await fetch(`${baseUrl}/metrics`, {
         headers: { authorization: `Bearer ${METRICS_TOKEN}` },
       });
