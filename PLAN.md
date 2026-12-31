@@ -153,7 +153,7 @@ SQL; replay-within-TTL accepted, ADR-002 nonce store remains the follow-up) are 
 
 ## Phase 7 — Adversarial matrix, demo, polish
 
-**Status:** 7a ✅ (#38) · 7b ✅ (#39) · 7c ✅ (#40) · 7d ✅ (#41, this PR).
+**Status:** 7a ✅ (#38) · 7b ✅ (#39) · 7c ✅ (#40) · 7d ✅ (#41).
 
 1. docker-compose: Postgres + two replicas + nginx round-robin; script proves
    discover → `input_required` (replica A) → retry `complete` (replica B), no sticky sessions.
