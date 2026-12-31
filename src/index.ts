@@ -1,7 +1,8 @@
 import { fileURLToPath } from 'node:url';
+import { createAuthRuntime, loadAuthConfig } from './auth/jwt.js';
 import { createCatalog } from './db/catalog.js';
 import { checkPoolHealth, createDbPool } from './db/pool.js';
-import { createHttpApp } from './http.js';
+import { createHttpApp, type HttpAppOptions } from './http.js';
 import { createMrtrRequestState } from './mcp/requestState.js';
 import { logger } from './observability/logger.js';
 import { createPiiRuleResolver, loadPolicy } from './policy/schema.js';
@@ -26,8 +27,19 @@ const catalog = pool
 // malformed secret fails startup via the codec's RangeError.
 const mrtr = createMrtrRequestState();
 
-const app = createHttpApp(
-  pool && catalog
+// Bearer authentication (PLAN.md Phase 6a). When every AUTH_* variable is
+// set, the MCP route requires a valid token (RFC 6750/8707/9728). Fully unset
+// disables the gate in development; NODE_ENV=production without them fails
+// startup (loadAuthConfig throws - fail closed). Partial or malformed config
+// always throws.
+const authConfig = loadAuthConfig();
+const auth = authConfig !== undefined ? createAuthRuntime(authConfig) : undefined;
+logger.info({ auth: auth !== undefined ? 'enabled' : 'disabled' }, 'bearer auth posture resolved');
+
+// The auth gate is wired even when the pool is absent, so an unauthenticated
+// probe never reaches the MCP router.
+const appOptions: HttpAppOptions = {
+  ...(pool && catalog
     ? {
         readinessCheck: () => checkPoolHealth(pool),
         serverDeps: {
@@ -37,8 +49,10 @@ const app = createHttpApp(
           ...(mrtr !== undefined ? { mrtr } : {}),
         },
       }
-    : {},
-);
+    : {}),
+  ...(auth !== undefined ? { auth } : {}),
+};
+const app = createHttpApp(appOptions);
 
 app.server.listen(port, () => {
   logger.info({ port }, 'queryguard-mcp listening');
