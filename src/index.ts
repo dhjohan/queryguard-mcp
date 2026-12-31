@@ -5,6 +5,7 @@ import { checkPoolHealth, createDbPool } from './db/pool.js';
 import { createHttpApp, type HttpAppOptions } from './http.js';
 import { createMrtrRequestState } from './mcp/requestState.js';
 import { logger } from './observability/logger.js';
+import { metrics } from './observability/metrics.js';
 import { createPiiRuleResolver, loadPolicy } from './policy/schema.js';
 
 const port = Number(process.env.PORT ?? 3000);
@@ -37,7 +38,9 @@ const auth = authConfig !== undefined ? createAuthRuntime(authConfig) : undefine
 logger.info({ auth: auth !== undefined ? 'enabled' : 'disabled' }, 'bearer auth posture resolved');
 
 // The auth gate is wired even when the pool is absent, so an unauthenticated
-// probe never reaches the MCP router.
+// probe never reaches the MCP router. The metrics registry is always wired;
+// the /metrics route answers 404 without a METRICS_TOKEN (fail closed).
+const metricsToken = process.env.METRICS_TOKEN;
 const appOptions: HttpAppOptions = {
   ...(pool && catalog
     ? {
@@ -51,6 +54,8 @@ const appOptions: HttpAppOptions = {
       }
     : {}),
   ...(auth !== undefined ? { auth } : {}),
+  metrics,
+  ...(metricsToken !== undefined && metricsToken !== '' ? { metricsToken } : {}),
 };
 const app = createHttpApp(appOptions);
 

@@ -11,13 +11,15 @@ import {
 } from '@modelcontextprotocol/server';
 import type { Pool } from 'pg'; // TYPE-ONLY — never import pg at runtime in src/mcp/
 import { z } from 'zod';
-import { readAuthScopes } from '../auth/context.js';
+import { readAuthScopes, readAuthSubject } from '../auth/context.js';
 import type { Catalog, CatalogTable } from '../db/catalog.js';
 import {
   type ExecutePipelineOutcome,
   runExecutePipeline,
   runExplainPipeline,
 } from '../guard/queryPipeline.js';
+import { type AuditFields, emitAudit } from '../observability/audit.js';
+import { type Metrics, metrics } from '../observability/metrics.js';
 import { findPiiRule, type Policy } from '../policy/schema.js';
 import {
   isMrtrApprovalPayload,
@@ -40,6 +42,12 @@ export interface QueryguardServerDeps {
   catalog: Catalog;
   /** MRTR request-state codec (`PLAN.md` Phase 5); absent = MRTR disabled. */
   mrtr?: MrtrRequestState;
+  /**
+   * Metrics registry for the tool/resource call counters (Phase 6c).
+   * Defaults to the process-wide `metrics` singleton; tests inject a fresh
+   * registry so `/metrics` output is asserted in isolation.
+   */
+  metrics?: Metrics;
 }
 
 const SERVER_NAME = 'queryguard-mcp';
@@ -58,6 +66,48 @@ const cacheHintPublic = {
   ttlMs: METADATA_CACHE_TTL_MS,
   cacheScope: 'public' as const,
 };
+
+/** Closed-set extras for the audit record; `sub` and `durationMs` are filled in here. */
+type AuditExtras = Partial<
+  Pick<
+    AuditFields,
+    | 'sqlFingerprint'
+    | 'tables'
+    | 'astVerdict'
+    | 'explainCost'
+    | 'budgetVerdict'
+    | 'maskedColumns'
+    | 'rowCount'
+    | 'mrtrUsed'
+  >
+>;
+
+/**
+ * One metrics increment + one audit record per completed call (Phase 6c).
+ * `verdict` on the `queryguard_requests_total` series doubles as the audit
+ * `outcome` - both come from small closed sets, so label cardinality stays
+ * bounded. `sub` is the verified principal or `anon`.
+ */
+function finishCall(
+  registry: Metrics,
+  ctx: ServerContext | undefined,
+  startedAt: number,
+  method: string,
+  tool: string,
+  outcome: string,
+  extras: AuditExtras = {},
+): void {
+  registry.requestsTotal(tool, outcome);
+  emitAudit({
+    ...extras,
+    method,
+    tool,
+    outcome,
+    mrtrUsed: extras.mrtrUsed ?? false,
+    sub: ctx === undefined ? undefined : readAuthSubject(ctx),
+    durationMs: performance.now() - startedAt,
+  });
+}
 
 function formatTableMetadata(table: CatalogTable, policy: Policy) {
   return {
@@ -152,6 +202,7 @@ function jsonToolText(payload: unknown): { content: [{ type: 'text'; text: strin
 
 function registerResources(server: McpServer, deps: QueryguardServerDeps): void {
   const { catalog, policy } = deps;
+  const registry = deps.metrics ?? metrics;
 
   server.registerResource(
     'schema-catalog',
@@ -163,34 +214,41 @@ function registerResources(server: McpServer, deps: QueryguardServerDeps): void 
       cacheHint: cacheHintPublic,
       scopeChallenge: requireScopes('schema:read'),
     },
-    async (uri) => {
-      const snapshot = await catalog.getSnapshot();
-      const tables = [...snapshot.tables.values()]
-        .filter(
-          (table) =>
-            policy.schemas.allowed.includes(table.schema) &&
-            !isTableDenied(table.schema, table.table, policy),
-        )
-        .sort((a, b) => `${a.schema}.${a.table}`.localeCompare(`${b.schema}.${b.table}`))
-        .map((table) => ({
-          schema: table.schema,
-          table: table.table,
-          kind: table.kind,
-          estimatedRows: table.reltuples,
-          sizeBytes: table.sizeBytes,
-          columnCount: table.columns.length,
-          indexCount: table.indexes.length,
-          piiColumnCount: table.columns.filter((col) => col.piiRule !== null).length,
-        }));
-      return {
-        contents: [
-          {
-            uri: uri.href,
-            mimeType: 'application/json',
-            text: JSON.stringify({ tables }),
-          },
-        ],
-      };
+    async (uri, ctx) => {
+      const startedAt = performance.now();
+      try {
+        const snapshot = await catalog.getSnapshot();
+        const tables = [...snapshot.tables.values()]
+          .filter(
+            (table) =>
+              policy.schemas.allowed.includes(table.schema) &&
+              !isTableDenied(table.schema, table.table, policy),
+          )
+          .sort((a, b) => `${a.schema}.${a.table}`.localeCompare(`${b.schema}.${b.table}`))
+          .map((table) => ({
+            schema: table.schema,
+            table: table.table,
+            kind: table.kind,
+            estimatedRows: table.reltuples,
+            sizeBytes: table.sizeBytes,
+            columnCount: table.columns.length,
+            indexCount: table.indexes.length,
+            piiColumnCount: table.columns.filter((col) => col.piiRule !== null).length,
+          }));
+        finishCall(registry, ctx, startedAt, 'resources/read', 'schema-catalog', 'ok');
+        return {
+          contents: [
+            {
+              uri: uri.href,
+              mimeType: 'application/json',
+              text: JSON.stringify({ tables }),
+            },
+          ],
+        };
+      } catch (error) {
+        finishCall(registry, ctx, startedAt, 'resources/read', 'schema-catalog', 'error');
+        throw error;
+      }
     },
   );
 
@@ -221,25 +279,37 @@ function registerResources(server: McpServer, deps: QueryguardServerDeps): void 
       cacheHint: cacheHintPublic,
       scopeChallenge: requireScopes('schema:read'),
     },
-    async (uri, variables) => {
-      const rawName = typeof variables.name === 'string' ? variables.name : '';
-      const parsed = parseQualifiedTableName(rawName, policy.schemas.allowed);
-      if (parsed === undefined || isTableDenied(parsed.schema, parsed.table, policy)) {
-        throw new ResourceNotFoundError(uri.href);
+    async (uri, variables, ctx) => {
+      const startedAt = performance.now();
+      try {
+        const rawName = typeof variables.name === 'string' ? variables.name : '';
+        const parsed = parseQualifiedTableName(rawName, policy.schemas.allowed);
+        if (parsed === undefined || isTableDenied(parsed.schema, parsed.table, policy)) {
+          finishCall(registry, ctx, startedAt, 'resources/read', 'schema-table', 'not_found');
+          throw new ResourceNotFoundError(uri.href);
+        }
+        const table = await catalog.getTable(parsed.schema, parsed.table);
+        if (table === undefined) {
+          finishCall(registry, ctx, startedAt, 'resources/read', 'schema-table', 'not_found');
+          throw new ResourceNotFoundError(uri.href);
+        }
+        finishCall(registry, ctx, startedAt, 'resources/read', 'schema-table', 'ok');
+        return {
+          contents: [
+            {
+              uri: uri.href,
+              mimeType: 'application/json',
+              text: JSON.stringify(formatTableMetadata(table, policy)),
+            },
+          ],
+        };
+      } catch (error) {
+        if (error instanceof ResourceNotFoundError) {
+          throw error;
+        }
+        finishCall(registry, ctx, startedAt, 'resources/read', 'schema-table', 'error');
+        throw error;
       }
-      const table = await catalog.getTable(parsed.schema, parsed.table);
-      if (table === undefined) {
-        throw new ResourceNotFoundError(uri.href);
-      }
-      return {
-        contents: [
-          {
-            uri: uri.href,
-            mimeType: 'application/json',
-            text: JSON.stringify(formatTableMetadata(table, policy)),
-          },
-        ],
-      };
     },
   );
 
@@ -253,15 +323,24 @@ function registerResources(server: McpServer, deps: QueryguardServerDeps): void 
       cacheHint: cacheHintPublic,
       scopeChallenge: requireScopes('schema:read'),
     },
-    async (uri) => ({
-      contents: [
-        {
-          uri: uri.href,
-          mimeType: 'application/json',
-          text: JSON.stringify(buildPolicySummary(policy)),
-        },
-      ],
-    }),
+    async (uri, ctx) => {
+      const startedAt = performance.now();
+      try {
+        finishCall(registry, ctx, startedAt, 'resources/read', 'policy-summary', 'ok');
+        return {
+          contents: [
+            {
+              uri: uri.href,
+              mimeType: 'application/json',
+              text: JSON.stringify(buildPolicySummary(policy)),
+            },
+          ],
+        };
+      } catch (error) {
+        finishCall(registry, ctx, startedAt, 'resources/read', 'policy-summary', 'error');
+        throw error;
+      }
+    },
   );
 }
 
@@ -368,6 +447,7 @@ async function requestApproval(
 
 function registerTools(server: McpServer, deps: QueryguardServerDeps): void {
   const { catalog, policy } = deps;
+  const registry = deps.metrics ?? metrics;
 
   // Deterministic registration order (spec 2026-07-28 cache stability).
   server.registerTool(
@@ -382,9 +462,11 @@ function registerTools(server: McpServer, deps: QueryguardServerDeps): void {
       annotations: readOnlyAnnotations,
       scopeChallenge: requireScopes('schema:read'),
     },
-    async ({ table }) => {
+    async ({ table }, ctx) => {
+      const startedAt = performance.now();
       const parsed = parseQualifiedTableName(table, policy.schemas.allowed);
       if (parsed === undefined) {
+        finishCall(registry, ctx, startedAt, 'tools/call', 'inspect_table', 'invalid_table');
         return {
           ...jsonToolText({
             error: 'invalid_table',
@@ -394,6 +476,7 @@ function registerTools(server: McpServer, deps: QueryguardServerDeps): void {
         };
       }
       if (isTableDenied(parsed.schema, parsed.table, policy)) {
+        finishCall(registry, ctx, startedAt, 'tools/call', 'inspect_table', 'table_denied');
         return {
           ...jsonToolText({
             error: 'table_denied',
@@ -404,6 +487,7 @@ function registerTools(server: McpServer, deps: QueryguardServerDeps): void {
       }
       const metadata = await catalog.getTable(parsed.schema, parsed.table);
       if (metadata === undefined) {
+        finishCall(registry, ctx, startedAt, 'tools/call', 'inspect_table', 'table_not_found');
         return {
           ...jsonToolText({
             error: 'table_not_found',
@@ -412,6 +496,7 @@ function registerTools(server: McpServer, deps: QueryguardServerDeps): void {
           isError: true,
         };
       }
+      finishCall(registry, ctx, startedAt, 'tools/call', 'inspect_table', 'complete');
       const payload = formatTableMetadata(metadata, policy);
       return {
         ...jsonToolText(payload),
@@ -437,14 +522,40 @@ function registerTools(server: McpServer, deps: QueryguardServerDeps): void {
       annotations: readOnlyAnnotations,
       scopeChallenge: requireScopes('query:explain'),
     },
-    async ({ sql, params }) => {
+    async ({ sql, params }, ctx) => {
+      const startedAt = performance.now();
       const outcome = await runExplainPipeline(sql, deps, params);
-      if (outcome.status !== 'ok') {
+      if (outcome.status === 'ast_denied') {
+        registry.astBlock(outcome.rule);
+        finishCall(registry, ctx, startedAt, 'tools/call', 'explain_query', 'ast_denied', {
+          sqlFingerprint: outcome.sqlFingerprint,
+          tables: outcome.tables,
+          astVerdict: 'deny',
+        });
         return {
           ...jsonToolText(outcome),
           isError: true,
         };
       }
+      if (outcome.status === 'preflight_error') {
+        finishCall(registry, ctx, startedAt, 'tools/call', 'explain_query', 'preflight_error', {
+          sqlFingerprint: outcome.sqlFingerprint,
+          tables: outcome.tables,
+          astVerdict: 'allow',
+        });
+        return {
+          ...jsonToolText(outcome),
+          isError: true,
+        };
+      }
+      registry.observeExplainCost(outcome.explain.metrics.totalCost);
+      finishCall(registry, ctx, startedAt, 'tools/call', 'explain_query', 'ok', {
+        sqlFingerprint: outcome.sqlFingerprint,
+        tables: outcome.tables,
+        astVerdict: 'allow',
+        explainCost: outcome.explain.metrics.totalCost,
+        budgetVerdict: outcome.explain.verdict,
+      });
       return {
         ...jsonToolText(outcome),
         structuredContent: outcome,
@@ -470,6 +581,7 @@ function registerTools(server: McpServer, deps: QueryguardServerDeps): void {
       scopeChallenge: requireScopes('query:execute'),
     },
     async ({ sql, params }, ctx) => {
+      const startedAt = performance.now();
       // Round 2+: the HMAC verify seam (mrtrServerOptions) has already
       // decoded any echoed state before this handler runs — requestState()
       // returns the codec's payload when MRTR is enabled, the raw
@@ -480,6 +592,10 @@ function registerTools(server: McpServer, deps: QueryguardServerDeps): void {
       // query:approve_expensive scope - refuse before acting on it.
       const stepUp = lacksApprovalScope(ctx);
       if (stepUp && verified !== undefined) {
+        registry.mrtr('insufficient_scope');
+        finishCall(registry, ctx, startedAt, 'tools/call', 'execute_query', 'insufficient_scope', {
+          mrtrUsed: true,
+        });
         return {
           ...jsonToolText(insufficientScopePayload()),
           isError: true,
@@ -488,19 +604,42 @@ function registerTools(server: McpServer, deps: QueryguardServerDeps): void {
       // The bare elicitation response is untrusted; acceptedContent validates
       // it against the same schema we requested. Only an explicit accept with
       // approve: true produces a grant.
+      const payload = isMrtrApprovalPayload(verified) ? verified : undefined;
+      const approvalResponse =
+        payload !== undefined
+          ? acceptedContent(ctx.mcpReq.inputResponses, APPROVAL_REQUEST_KEY, approvalSchema)
+          : undefined;
+      const declined = approvalResponse !== undefined && approvalResponse.approve === false;
       const grant =
-        isMrtrApprovalPayload(verified) &&
-        acceptedContent(ctx.mcpReq.inputResponses, APPROVAL_REQUEST_KEY, approvalSchema)
-          ?.approve === true
-          ? { approved: { sqlSha256: verified.sql_sha256, limit: verified.limit } }
+        payload !== undefined && approvalResponse?.approve === true
+          ? { approved: { sqlSha256: payload.sql_sha256, limit: payload.limit } }
           : undefined;
 
       const outcome = await runExecutePipeline(sql, deps, params, grant);
 
       if (outcome.status === 'needs_confirmation') {
+        const explainCost = outcome.explainSummary.metrics.totalCost;
+        registry.observeExplainCost(explainCost);
         // Phase 6a step-up: without query:approve_expensive the over-budget
         // path is a structured refusal - never executes, never re-elicits.
         if (stepUp) {
+          registry.mrtr('insufficient_scope');
+          finishCall(
+            registry,
+            ctx,
+            startedAt,
+            'tools/call',
+            'execute_query',
+            'insufficient_scope',
+            {
+              sqlFingerprint: outcome.sqlFingerprint,
+              tables: outcome.tables,
+              astVerdict: 'allow',
+              explainCost,
+              budgetVerdict: 'NEEDS_CONFIRMATION',
+              mrtrUsed: true,
+            },
+          );
           return {
             ...jsonToolText(insufficientScopePayload()),
             isError: true,
@@ -511,19 +650,112 @@ function registerTools(server: McpServer, deps: QueryguardServerDeps): void {
         // restarts the flow explicitly (no approval loop). A form-less client
         // or disabled MRTR gets the structured refusal too (PLAN item 2).
         if (verified !== undefined || deps.mrtr === undefined || !elicitationFormDeclared(ctx)) {
+          if (verified !== undefined) {
+            registry.mrtr(declined ? 'rejected' : 'invalid');
+          }
+          finishCall(
+            registry,
+            ctx,
+            startedAt,
+            'tools/call',
+            'execute_query',
+            'needs_confirmation',
+            {
+              sqlFingerprint: outcome.sqlFingerprint,
+              tables: outcome.tables,
+              astVerdict: 'allow',
+              explainCost,
+              budgetVerdict: 'NEEDS_CONFIRMATION',
+              mrtrUsed: verified !== undefined,
+            },
+          );
           return {
             ...jsonToolText(outcome),
             isError: true,
           };
         }
+        registry.mrtr('elicited');
+        finishCall(registry, ctx, startedAt, 'tools/call', 'execute_query', 'input_required', {
+          sqlFingerprint: outcome.sqlFingerprint,
+          tables: outcome.tables,
+          astVerdict: 'allow',
+          explainCost,
+          budgetVerdict: 'NEEDS_CONFIRMATION',
+          mrtrUsed: true,
+        });
         return requestApproval(outcome, ctx, deps.mrtr);
       }
-      if (outcome.status !== 'complete') {
+      if (outcome.status === 'ast_denied') {
+        registry.astBlock(outcome.rule);
+        finishCall(registry, ctx, startedAt, 'tools/call', 'execute_query', 'ast_denied', {
+          sqlFingerprint: outcome.sqlFingerprint,
+          tables: outcome.tables,
+          astVerdict: 'deny',
+        });
         return {
           ...jsonToolText(outcome),
           isError: true,
         };
       }
+      if (outcome.status === 'budget_denied') {
+        const explainCost = outcome.explainSummary.metrics.totalCost;
+        registry.observeExplainCost(explainCost);
+        finishCall(registry, ctx, startedAt, 'tools/call', 'execute_query', 'budget_denied', {
+          sqlFingerprint: outcome.sqlFingerprint,
+          tables: outcome.tables,
+          astVerdict: 'allow',
+          explainCost,
+          budgetVerdict: 'DENY',
+        });
+        return {
+          ...jsonToolText(outcome),
+          isError: true,
+        };
+      }
+      if (outcome.status === 'approval_invalid') {
+        registry.mrtr('invalid');
+        finishCall(registry, ctx, startedAt, 'tools/call', 'execute_query', 'approval_invalid', {
+          sqlFingerprint: outcome.sqlFingerprint,
+          tables: outcome.tables,
+          astVerdict: 'allow',
+          budgetVerdict: 'NEEDS_CONFIRMATION',
+          mrtrUsed: true,
+        });
+        return {
+          ...jsonToolText(outcome),
+          isError: true,
+        };
+      }
+      if (outcome.status === 'error') {
+        finishCall(registry, ctx, startedAt, 'tools/call', 'execute_query', 'error', {
+          sqlFingerprint: outcome.sqlFingerprint,
+          tables: outcome.tables,
+          astVerdict: 'allow',
+        });
+        return {
+          ...jsonToolText(outcome),
+          isError: true,
+        };
+      }
+      const explainCost = outcome.explainSummary.metrics.totalCost;
+      registry.observeExplainCost(explainCost);
+      // The granted approval was consumed only when the pipeline actually
+      // chose to execute an over-budget query.
+      const approvalUsed =
+        grant !== undefined && outcome.explainSummary.verdict === 'NEEDS_CONFIRMATION';
+      if (approvalUsed) {
+        registry.mrtr('approved');
+      }
+      finishCall(registry, ctx, startedAt, 'tools/call', 'execute_query', 'complete', {
+        sqlFingerprint: outcome.sqlFingerprint,
+        tables: outcome.tables,
+        astVerdict: 'allow',
+        explainCost,
+        budgetVerdict: outcome.explainSummary.verdict,
+        maskedColumns: outcome.maskedColumns,
+        rowCount: outcome.rowCount,
+        mrtrUsed: approvalUsed,
+      });
       return {
         ...jsonToolText(outcome),
         structuredContent: outcome,

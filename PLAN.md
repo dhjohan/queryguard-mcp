@@ -7,17 +7,17 @@ design: `ARCHITECTURE.md` · state: `HANDOFF.md`.
 
 ## Status board
 
-| Step     | Scope                                                            | State                             |
-| :------- | :--------------------------------------------------------------- | :-------------------------------- |
-| Phase −1 | Repo hardening: secret scanning, CI gates, governance, ruleset   | ✅ merged (PR #1)                 |
-| Step 1   | Bootstrap: toolchain, lockfile, CI build/audit gates, smoke test | ✅ merged (PR #2)                 |
-| Phase 1  | Sandboxed DB + catalog introspection                             | ✅ merged (#6, #7, #10)           |
-| Phase 2  | SQL AST firewall                                                 | ✅ merged (#11, #12, #14)         |
-| Phase 3  | Cost budgets + PII redactor                                      | ✅ 3a (#16) · 3b (#17) · 3c (#24) |
-| Phase 4  | Stateless MCP server (tools/resources)                           | ✅ merged (#27, #28)              |
-| Phase 5  | Human-in-the-loop `input_required` (MRTR)                        | ✅ merged (#29, #30)              |
-| Phase 6  | Auth, rate limiting, audit, metrics                              | ⏳                                |
-| Phase 7  | Adversarial suite + multi-replica demo + README polish           | ⏳                                |
+| Step     | Scope                                                            | State                              |
+| :------- | :--------------------------------------------------------------- | :--------------------------------- |
+| Phase −1 | Repo hardening: secret scanning, CI gates, governance, ruleset   | ✅ merged (PR #1)                  |
+| Step 1   | Bootstrap: toolchain, lockfile, CI build/audit gates, smoke test | ✅ merged (PR #2)                  |
+| Phase 1  | Sandboxed DB + catalog introspection                             | ✅ merged (#6, #7, #10)            |
+| Phase 2  | SQL AST firewall                                                 | ✅ merged (#11, #12, #14)          |
+| Phase 3  | Cost budgets + PII redactor                                      | ✅ 3a (#16) · 3b (#17) · 3c (#24)  |
+| Phase 4  | Stateless MCP server (tools/resources)                           | ✅ merged (#27, #28)               |
+| Phase 5  | Human-in-the-loop `input_required` (MRTR)                        | ✅ merged (#29, #30)               |
+| Phase 6  | Auth, rate limiting, audit, metrics                              | ✅ merged (6a #34, 6b #35, 6c #36) |
+| Phase 7  | Adversarial suite + multi-replica demo + README polish           | ⏳                                 |
 
 > **Post-review remediation (2026-12-29).** A third-party security review of the Phase 1–3
 > code landed six hardening PRs: #20 (PII-oracle / firewall bypasses), #21 (denied functions),
@@ -125,13 +125,31 @@ SQL; replay-within-TTL accepted, ADR-002 nonce store remains the follow-up) are 
 
 ## Phase 6 — Auth, rate limiting, audit, metrics
 
-1. `src/auth/jwt.ts`: JWKS verify, `iss`, `aud` (RFC 8707), scopes per tool
-   (`schema:read`, `query:explain`, `query:execute`, `query:approve_expensive`); prefer SDK
-   bearer helpers + RFC 9728 protected-resource metadata endpoint.
-2. `src/auth/rateLimit.ts`: token bucket per `(sub, Mcp-Name)`; `429` + `Retry-After`;
-   document Redis-for-fleet caveat.
-3. `src/observability/`: pino audit record (see ARCHITECTURE §9) + Prometheus/OTel counters;
-   `/healthz` stays live; `/readyz` landed in Phase 1 with the db pool.
+**Status:** ✅ complete — 6a JWT/JWKS auth + per-tool scopes + principal-bound MRTR (PR #34);
+6b token-bucket rate limiter (PR #35); 6c audit record + Prometheus metrics + token-gated
+`/metrics` (PR #36).
+
+1. `src/auth/jwt.ts` ✅ (6a) — JWKS verify via the SDK bearer helpers, `iss` + `aud`
+   (RFC 8707 resource indicator), scope challenges per tool (`schema:read`, `query:explain`,
+   `query:execute`, `query:approve_expensive`). The RFC 9728 protected-resource metadata
+   endpoint is served unauthenticated at `/.well-known/oauth-protected-resource*`; AS metadata
+   pass-through is deliberately NOT served (it would fabricate AS endpoints). Step-up scope
+   `query:approve_expensive` gates MRTR approval presentation/consumption with a structured
+   refusal (never executes, never re-elicits); auth-disabled deployments tolerate absent
+   authInfo. The MRTR codec `bind` was upgraded to `JSON.stringify([sub, method])` (cross-user
+   replay rejected at the codec; two-distinct-`sub` case pinned by integration test).
+   `ctx.http.authInfo` is not in the published SDK types, hence the narrow-cast readers in
+   `src/auth/context.ts`.
+2. `src/auth/rateLimit.ts` ✅ (6b) — token bucket per `(principal, toolKey)`; `429` +
+   `Retry-After`; bounded LRU (`maxBuckets` 10 000); defaults 30 tokens / 5 rps,
+   `execute_query` 10/1, `explain_query` 20/2; principals are the verified `sub` (or `anon`).
+   Process-local by design — a per-replica bound, matching the stateless fleet; document the
+   Redis-for-fleet caveat when moving beyond a single replica pair (see Phase 7).
+3. `src/observability/` ✅ (6c) — pino audit record, one per tool/resource call, fingerprints
+   and verdicts only (15 fields, dedicated `queryguard-audit` instance, `x-request-id` bound via
+   `AsyncLocalStorage`); zero-dependency Prometheus registry (text format 0.0.4) scraped from
+   token-gated `GET /metrics` (404 unless `METRICS_TOKEN` is set); `/healthz` stays live;
+   `/readyz` landed in Phase 1 with the db pool.
 
 ## Phase 7 — Adversarial matrix, demo, polish
 
