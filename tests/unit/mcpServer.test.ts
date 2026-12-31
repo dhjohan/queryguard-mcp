@@ -42,6 +42,7 @@ describe('MCP server surface (unit)', () => {
 
   beforeAll(async () => {
     app = createHttpApp({
+      rateLimiter: false,
       serverDeps: { pool: forbiddenPool(), policy, catalog: emptyCatalog() },
     });
     await new Promise<void>((resolve) => app.server.listen(0, resolve));

@@ -109,7 +109,7 @@ describe('sandboxed Postgres role', () => {
     let baseUrl: string;
 
     beforeAll(async () => {
-      app = createHttpApp({ readinessCheck: () => checkPoolHealth(pool) });
+      app = createHttpApp({ readinessCheck: () => checkPoolHealth(pool), rateLimiter: false });
       await new Promise<void>((resolve) => app.server.listen(0, resolve));
       const address = app.server.address() as AddressInfo;
       baseUrl = `http://127.0.0.1:${address.port}`;

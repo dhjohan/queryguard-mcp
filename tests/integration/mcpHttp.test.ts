@@ -61,6 +61,7 @@ describe('MCP over HTTP (integration)', () => {
     app = createHttpApp({
       readinessCheck: () => checkPoolHealth(pool),
       serverDeps: { pool, policy, catalog },
+      rateLimiter: false,
     });
     await new Promise<void>((resolve) => app.server.listen(0, resolve));
     const address = app.server.address() as AddressInfo;
@@ -315,6 +316,7 @@ describe('MCP over HTTP (integration)', () => {
       };
       const strictApp = createHttpApp({
         serverDeps: { pool, policy: strictPolicy, catalog },
+        rateLimiter: false,
       });
       await new Promise<void>((resolve) => strictApp.server.listen(0, resolve));
       const strictUrl = `http://127.0.0.1:${(strictApp.server.address() as AddressInfo).port}`;
@@ -428,6 +430,7 @@ describe('MCP over HTTP (integration)', () => {
 
     it('answers -32021 when a tool requires an undeclared client capability', async () => {
       const strictApp = createHttpApp({
+        rateLimiter: false,
         mcpServerFactory: (): McpServer => {
           const server = new McpServer({ name: 'capability-probe', version: '0.0.0' });
           server.registerTool(

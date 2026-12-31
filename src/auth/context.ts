@@ -19,10 +19,15 @@ export function readAuthInfo(ctx: ServerContext): AuthInfo | undefined {
   return http?.authInfo;
 }
 
+/** The `sub` on a verified `AuthInfo`, or `undefined` when absent. */
+export function readAuthSubjectFromInfo(info: AuthInfo | undefined): string | undefined {
+  const sub = info?.extra?.sub;
+  return typeof sub === 'string' && sub.length > 0 ? sub : undefined;
+}
+
 /** The authenticated subject (`sub`) for this request, or `undefined` when absent. */
 export function readAuthSubject(ctx: ServerContext): string | undefined {
-  const sub = readAuthInfo(ctx)?.extra?.sub;
-  return typeof sub === 'string' && sub.length > 0 ? sub : undefined;
+  return readAuthSubjectFromInfo(readAuthInfo(ctx));
 }
 
 /** The scopes on the verified token, or `undefined` when auth is disabled. */

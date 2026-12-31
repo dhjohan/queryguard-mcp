@@ -11,7 +11,9 @@ import {
   type McpServerFactory,
   requireBearerAuth,
 } from '@modelcontextprotocol/server';
+import { readAuthSubjectFromInfo } from './auth/context.js';
 import type { AuthRuntime } from './auth/jwt.js';
+import { normalizeRateLimitToolKey, TokenBucketRateLimiter } from './auth/rateLimit.js';
 import { createQueryguardServer, type QueryguardServerDeps } from './mcp/serverFactory.js';
 import { logger } from './observability/logger.js';
 
@@ -40,6 +42,14 @@ export interface HttpAppOptions {
    * (development/test posture).
    */
   auth?: AuthRuntime;
+  /**
+   * Rate limiter (Phase 6b). `undefined` installs the default token-bucket
+   * limiter (production posture); `false` disables limiting; a constructed
+   * `TokenBucketRateLimiter` overrides the defaults. Probes and the RFC 9728
+   * document are never limited; the limiter runs after auth, before the
+   * MCP handler.
+   */
+  rateLimiter?: TokenBucketRateLimiter | false;
 }
 
 /**
@@ -147,6 +157,58 @@ function serveProtectedResourceMetadata(
   res.end(body);
 }
 
+/** Thrown when a POST body exceeds MAX_BODY_BYTES. */
+class PayloadTooLargeError extends Error {
+  override readonly name = 'PayloadTooLargeError';
+}
+
+const MAX_BODY_BYTES = 4 * 1024 * 1024;
+
+/** Buffers a POST body with a hard cap (the SDK adapter's default is the same 4 MiB). */
+async function readBodyBuffer(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string);
+    size += buffer.length;
+    if (size > maxBytes) {
+      throw new PayloadTooLargeError(`request body exceeded ${maxBytes} bytes`);
+    }
+    chunks.push(buffer);
+  }
+  return Buffer.concat(chunks);
+}
+
+/** Writes a small JSON response with the RFC 9728-style permissive CORS header. */
+function respondJson(
+  res: ServerResponse,
+  status: number,
+  body: Record<string, unknown>,
+  extraHeaders: Record<string, string> = {},
+): void {
+  res.writeHead(status, {
+    'content-type': 'application/json',
+    'access-control-allow-origin': '*',
+    ...extraHeaders,
+  });
+  res.end(JSON.stringify(body));
+}
+
+/** Wraps an already-buffered body in the adapter's request shape (parse-error replay). */
+function replayAdapterRequest(
+  req: IncomingMessage,
+  authInfo: AuthInfo | undefined,
+  raw: Buffer,
+): NodeIncomingMessageLike {
+  const base = toAdapterRequest(req, authInfo);
+  return {
+    ...base,
+    [Symbol.asyncIterator]: async function* () {
+      yield raw;
+    },
+  };
+}
+
 /**
  * Composes the HTTP surface: liveness/readiness endpoints plus the stateless
  * 2026-07-28 MCP endpoint (`legacy: 'reject'` - 2025-era traffic is refused
@@ -155,9 +217,20 @@ function serveProtectedResourceMetadata(
  * When `auth` is set, the RFC 9728 discovery document is served
  * unauthenticated and every other MCP request must carry a valid bearer
  * token (challenges are answered before the MCP handler sees the request).
+ * The Phase 6b token-bucket limiter runs after auth, before the MCP handler
+ * (429 + `Retry-After` when a principal's bucket is exhausted); probes and
+ * the discovery document are never limited. When the limiter is enabled the
+ * POST body is buffered (4 MiB cap) so the tool key can be classified; the
+ * parsed body is then handed to the MCP handler pre-parsed.
  */
 export function createHttpApp(options: HttpAppOptions = {}): HttpApp {
-  const { readinessCheck, serverDeps, mcpServerFactory, auth } = options;
+  const { readinessCheck, serverDeps, mcpServerFactory, auth, rateLimiter } = options;
+  const limiter =
+    rateLimiter === undefined
+      ? new TokenBucketRateLimiter()
+      : rateLimiter === false
+        ? undefined
+        : rateLimiter;
   const handler = createMcpHandler(mcpServerFactory ?? (() => createQueryguardServer(serverDeps)), {
     legacy: 'reject',
   });
@@ -225,6 +298,63 @@ export function createHttpApp(options: HttpAppOptions = {}): HttpApp {
           return;
         }
         authInfo = outcome;
+      }
+      const contentType =
+        typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : '';
+      const isJsonPost =
+        req.method === 'POST' && contentType.toLowerCase().includes('application/json');
+      if (limiter !== undefined && isJsonPost) {
+        let raw: Buffer;
+        try {
+          raw = await readBodyBuffer(req, MAX_BODY_BYTES);
+        } catch (error) {
+          if (error instanceof PayloadTooLargeError) {
+            respondJson(res, 413, {
+              error: 'payload_too_large',
+              message: `Request body exceeded ${MAX_BODY_BYTES} bytes.`,
+            });
+            return;
+          }
+          throw error;
+        }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(raw.toString('utf8'));
+        } catch {
+          parsed = undefined;
+        }
+        const message =
+          typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+            ? (parsed as Record<string, unknown>)
+            : undefined;
+        if (message !== undefined && typeof message.method === 'string') {
+          const toolKey = normalizeRateLimitToolKey(message.method, message.params);
+          const principal = readAuthSubjectFromInfo(authInfo) ?? 'anon';
+          const decision = limiter.check(principal, toolKey);
+          if (!decision.allowed) {
+            const retryAfter = decision.retryAfterSeconds ?? 1;
+            respondJson(
+              res,
+              429,
+              {
+                error: 'rate_limited',
+                message: `Too many requests for ${toolKey}. Retry after ${retryAfter} seconds.`,
+                retry_after: retryAfter,
+              },
+              { 'retry-after': String(retryAfter) },
+            );
+            return;
+          }
+        }
+        if (parsed !== undefined) {
+          // Hand the already-parsed message straight to the MCP handler.
+          await nodeHandler(toAdapterRequest(req, authInfo), res, parsed);
+          return;
+        }
+        // Unparseable body: replay the buffered bytes so the MCP handler's
+        // own parse-error path sees the exact same input as before.
+        await nodeHandler(replayAdapterRequest(req, authInfo, raw), res);
+        return;
       }
       await nodeHandler(toAdapterRequest(req, authInfo), res);
     };
