@@ -1,0 +1,120 @@
+# queryguard-mcp DEMO-ONLY guard policy for the one-command local MRTR walkthrough
+# (`docker compose --profile demo up -d --wait && npm run demo`).
+#
+# IDENTICAL to db/policy.yaml except `soft_total_cost` is lowered 5000 -> 500 so the
+# seeded `audit_events` 'login' query (EXPLAIN cost ~1414 on a fresh seed) lands in the
+# NEEDS_CONFIRMATION zone and exercises the MRTR approval flow end to end.
+#
+# Why a separate file instead of editing db/policy.yaml: the production policy is a
+# reviewed security artifact; demo tuning must not leak into it. The hard caps
+# (hard_total_cost, block_seq_scan_over_rows, statement_timeout_ms) are UNCHANGED.
+# This file is referenced ONLY by the `demo` compose profile; CI and production use
+# db/policy.yaml.
+version: 1
+
+schemas:
+  allowed:
+    - public
+
+tables:
+  denied: []
+
+limits:
+  default_row_limit: 500
+  max_row_limit: 5000
+  max_result_bytes: 262144 # 256 KiB
+  statement_timeout_ms: 3000
+
+budgets:
+  soft_total_cost: 500 # DEMO ONLY (production: 5000) — lowers the approval zone
+  soft_rows: 100000
+  hard_total_cost: 50000
+  hard_rows: 1000000
+  block_seq_scan_over_rows: 100000
+
+functions:
+  denied:
+    - pg_sleep
+    - pg_read_file
+    - pg_read_binary_file
+    - pg_ls_dir
+    - pg_stat_file
+    - lo_import
+    - lo_export
+    - lo_get
+    - lo_put
+    - set_config
+    - nextval
+    - setval
+    - pg_terminate_backend
+    - pg_cancel_backend
+    - pg_reload_conf
+    - pg_rotate_logfile
+    - pg_advisory_lock
+    - pg_advisory_unlock
+    - dblink
+    - dblink_connect
+    - dblink_exec
+    - current_setting
+    - query_to_xml
+    - query_to_xmlschema
+    - query_to_xml_and_xmlschema
+    - table_to_xml
+    - table_to_xmlschema
+    - table_to_xml_and_xmlschema
+    - cursor_to_xml
+    - database_to_xml
+    - schema_to_xml
+    - schema_to_xmlschema
+
+pii:
+  rules:
+    - schema: public
+      table: users
+      column: email
+      strategy: mask_email
+      allow_filter: false
+    - schema: public
+      table: users
+      column: phone
+      strategy: mask_phone
+      allow_filter: false
+    - schema: public
+      table: users
+      column: full_name
+      strategy: initials
+      allow_filter: false
+    - schema: public
+      table: users
+      column: password_hash
+      strategy: hard_deny
+      allow_filter: false
+    - schema: public
+      table: users
+      column: ssn_encrypted
+      strategy: hard_deny
+      allow_filter: false
+    - schema: public
+      table: api_keys
+      column: secret_hash
+      strategy: hard_deny
+      allow_filter: false
+
+verdict_matrix:
+  - verdict: DENY
+    when:
+      total_cost: over_hard
+  - verdict: DENY
+    when:
+      rows: over_hard
+  - verdict: DENY
+    when:
+      seq_scan_rows: over_block
+  - verdict: NEEDS_CONFIRMATION
+    when:
+      total_cost: over_soft
+  - verdict: NEEDS_CONFIRMATION
+    when:
+      rows: over_soft
+  - verdict: ALLOW
+    when: {}
